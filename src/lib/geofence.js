@@ -46,6 +46,10 @@ const defaultSession = {
   radius: 100, // Default 100 meter
   ruangan: "Ruang 207",
   kelasId: "global",
+  pin: "15710",
+  qrNonce: null,
+  qrTimestamp: null,
+  kelasNama: null,
   updatedAt: new Date().toISOString(),
 };
 activeGeofences.set("global", { ...defaultSession });
@@ -61,9 +65,20 @@ function getActiveGeofence(kelasId) {
 }
 
 /**
- * Mengatur status aktif/nonaktif dan radius geofence dari web dosen.
+ * Mengatur status aktif/nonaktif, radius geofence, dan token QR/PIN dari web dosen.
  */
-function setActiveGeofence({ kelasId = "global", isActive, latitude, longitude, radius, ruangan }) {
+function setActiveGeofence({
+  kelasId = "global",
+  isActive,
+  latitude,
+  longitude,
+  radius,
+  ruangan,
+  pin,
+  qrNonce,
+  qrTimestamp,
+  kelasNama,
+}) {
   const existing = getActiveGeofence(kelasId);
   const updated = {
     ...existing,
@@ -72,6 +87,10 @@ function setActiveGeofence({ kelasId = "global", isActive, latitude, longitude, 
     ...(longitude !== undefined && !isNaN(parseFloat(longitude)) && { longitude: parseFloat(longitude) }),
     ...(radius !== undefined && !isNaN(parseFloat(radius)) && { radius: parseFloat(radius) }),
     ...(ruangan !== undefined && { ruangan: String(ruangan) }),
+    ...(pin !== undefined && pin !== null && String(pin).trim() !== "" && { pin: String(pin).trim() }),
+    ...(qrNonce !== undefined && qrNonce !== null && { qrNonce: String(qrNonce).trim() }),
+    ...(qrTimestamp !== undefined && !isNaN(Number(qrTimestamp)) && { qrTimestamp: Number(qrTimestamp) }),
+    ...(kelasNama !== undefined && kelasNama !== null && { kelasNama: String(kelasNama) }),
     kelasId: kelasId || "global",
     updatedAt: new Date().toISOString(),
   };

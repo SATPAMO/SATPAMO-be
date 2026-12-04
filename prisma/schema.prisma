@@ -48,6 +48,7 @@ model Mahasiswa {
 
   attendances     Attendance[]
   kelasMahasiswas KelasMahasiswa[]
+  notifications   Notification[]
 
   @@map("mahasiswas")
 }
@@ -65,9 +66,10 @@ model Kelas {
   updatedAt   DateTime         @updatedAt
 
   dosen       Dosen            @relation(fields: [dosenId], references: [id], onDelete: Cascade)
-  jadwals     JadwalKelas[]
-  mahasiswas  KelasMahasiswa[]
-  attendances Attendance[]
+  jadwals       JadwalKelas[]
+  mahasiswas    KelasMahasiswa[]
+  attendances   Attendance[]
+  notifications Notification[]
 
   @@map("kelas")
 }
@@ -167,4 +169,38 @@ model AiReport {
   generatedAt DateTime @default(now())
 
   @@map("ai_reports")
+}
+
+// ─────────────────────────────────────────────
+// Notification — Notifikasi in-app & sinkronisasi mobile mahasiswa
+// ─────────────────────────────────────────────
+model Notification {
+  id           String           @id @default(cuid())
+  mahasiswaId  String
+  kelasId      String?
+  sender       String
+  title        String
+  categoryTag  String
+  body         String           @db.Text
+  type         NotificationType @default(SISTEM)
+  timeSchedule String?
+  classMode    String?
+  roomLocation String?
+  actionLabel  String?
+  actionUrl    String?
+  isRead       Boolean          @default(false)
+  createdAt    DateTime         @default(now())
+
+  mahasiswa    Mahasiswa        @relation(fields: [mahasiswaId], references: [id], onDelete: Cascade)
+  kelas        Kelas?           @relation(fields: [kelasId], references: [id], onDelete: SetNull)
+
+  @@index([mahasiswaId, createdAt])
+  @@index([mahasiswaId, isRead])
+  @@index([kelasId, createdAt])
+  @@map("notifications")
+}
+
+enum NotificationType {
+  SISTEM
+  DOSEN
 }
