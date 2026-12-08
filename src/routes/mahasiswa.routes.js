@@ -124,6 +124,22 @@ router.get("/", async (req, res) => {
   }
 });
 
+async function fetchStudentEnrollments(mahasiswaId) {
+  return prisma.kelasMahasiswa.findMany({
+    where: { mahasiswaId },
+    include: {
+      kelas: {
+        include: {
+          dosen: { select: { id: true, username: true, email: true } },
+          jadwals: { orderBy: { hari: "asc" } },
+          _count: { select: { mahasiswas: true } },
+        },
+      },
+    },
+    orderBy: { enrolledAt: "desc" },
+  });
+}
+
 // ─── GET /api/mahasiswa/me/jadwal ─────────────────────────────────────────────
 // Mengambil jadwal perkuliahan khusus untuk mahasiswa yang sedang login
 router.get("/me/jadwal", async (req, res) => {
@@ -135,17 +151,7 @@ router.get("/me/jadwal", async (req, res) => {
   }
 
   try {
-    const enrollments = await prisma.kelasMahasiswa.findMany({
-      where: { mahasiswaId: req.user.id },
-      include: {
-        kelas: {
-          include: {
-            dosen: { select: { id: true, username: true, email: true } },
-            jadwals: { orderBy: { hari: "asc" } },
-          },
-        },
-      },
-    });
+    const enrollments = await fetchStudentEnrollments(req.user.id);
 
     const jadwals = [];
     for (const e of enrollments) {
@@ -187,19 +193,7 @@ router.get("/me/kelas", async (req, res) => {
   }
 
   try {
-    const enrollments = await prisma.kelasMahasiswa.findMany({
-      where: { mahasiswaId: req.user.id },
-      include: {
-        kelas: {
-          include: {
-            dosen: { select: { id: true, username: true, email: true } },
-            jadwals: true,
-            _count: { select: { mahasiswas: true } },
-          },
-        },
-      },
-      orderBy: { enrolledAt: "desc" },
-    });
+    const enrollments = await fetchStudentEnrollments(req.user.id);
 
     const classes = enrollments.map((e) => ({
       id: e.kelas.id,
@@ -216,6 +210,42 @@ router.get("/me/kelas", async (req, res) => {
   } catch (err) {
     console.error("[MAHASISWA] GET /me/kelas error:", err);
     return res.status(500).json({ success: false, message: "Gagal memuat kelas: " + err.message });
+  }
+});
+
+// ─── GET /api/mahasiswa/me/krs ────────────────────────────────────────────────
+// Mengambil daftar mata kuliah aktif (KRS) mahasiswa yang sedang login
+router.get("/me/krs", async (req, res) => {
+  if (req.user.role !== "MAHASISWA") {
+    return res.status(403).json({
+      success: false,
+      message: "Endpoint ini khusus untuk akun mahasiswa yang login.",
+    });
+  }
+
+  try {
+    const enrollments = await fetchStudentEnrollments(req.user.id);
+
+    const krs = enrollments.map((e) => ({
+      id: e.kelas.id,
+      kelasId: e.kelas.id,
+      kode: e.kelas.kode,
+      kodeKelas: e.kelas.kode,
+      nama: e.kelas.nama,
+      namaKelas: e.kelas.nama,
+      deskripsi: e.kelas.deskripsi,
+      dosen: e.kelas.dosen ? e.kelas.dosen.username : null,
+      dosenDetail: e.kelas.dosen,
+      jadwals: e.kelas.jadwals,
+      totalMahasiswa: e.kelas._count.mahasiswas,
+      enrolledAt: e.enrolledAt,
+      status: "AKTIF",
+    }));
+
+    return res.json({ success: true, data: krs, total: krs.length });
+  } catch (err) {
+    console.error("[MAHASISWA] GET /me/krs error:", err);
+    return res.status(500).json({ success: false, message: "Gagal memuat KRS: " + err.message });
   }
 });
 

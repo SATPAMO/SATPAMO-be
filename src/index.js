@@ -10,6 +10,8 @@ const aiRoutes         = require("./routes/ai.routes");
 const kelasRoutes        = require("./routes/kelas.routes");
 const faceRoutes         = require("./routes/face.routes");
 const notificationRoutes = require("./routes/notification.routes");
+const pengaturanRoutes   = require("./routes/pengaturan.routes");
+const { startPhotoRetentionJob } = require("./lib/photoRetention");
 
 const app  = express();
 const PORT = process.env.PORT || 3001;
@@ -46,6 +48,7 @@ app.use("/api/ai",         aiRoutes);
 app.use("/api/kelas",         kelasRoutes);
 app.use("/api/face",          faceRoutes);
 app.use("/api/notifications", notificationRoutes);
+app.use("/api/pengaturan",    pengaturanRoutes);
 
 // ─── Health Check ─────────────────────────────────────────────────────────────
 app.get("/api/health", (_req, res) => {
@@ -77,6 +80,7 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(`\n🚀 SAMA Backend berjalan di http://localhost:${PORT} (0.0.0.0)`);
   console.log(`📋 Health check: http://localhost:${PORT}/api/health`);
   console.log(`🔑 Gemini AI: ${process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "your_gemini_api_key_here" ? "✅ Configured" : "⚠️  Belum dikonfigurasi (isi GEMINI_API_KEY di .env)"}\n`);
+  startPhotoRetentionJob();
 });
 
 module.exports = app;

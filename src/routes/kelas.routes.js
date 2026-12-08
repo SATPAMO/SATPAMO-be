@@ -11,6 +11,7 @@ const {
   parseExcelBuffer,
   checkScheduleConflict,
 } = require("../lib/scheduleValidator");
+const { getPengaturanKuota } = require("../lib/pengaturanKuota");
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -1210,6 +1211,234 @@ router.delete("/:id/mahasiswa/:mahasiswaId", async (req, res) => {
   }
 });
 
+
+// ─── GET /api/kelas/:id/statistik ───────────────────────────────────────────
+// Payload statistik kehadiran satu kelas: sesi, tren, distribusi, per mahasiswa.
+router.get("/:id/statistik", async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const { error, kelas } = await checkKelasAccess(id, req.user);
+    if (error) return res.status(error.status).json({ success: false, message: error.message });
+
+    const [jadwals, members, setting] = await Promise.all([
+      prisma.jadwalKelas.findMany({ where: { kelasId: id } }),
+      prisma.kelasMahasiswa.findMany({
+        where: { kelasId: id },
+        include: { mahasiswa: { select: { id: true, nim: true, name: true } } },
+      }),
+      getPengaturanKuota(id),
+    ]);
+
+    const roster = members.map((m) => m.mahasiswa);
+    const mahasiswaIds = roster.map((m) => m.id);
+    const minPercent = setting.minAttendancePercent;
+
+    // Kebijakan konversi keterlambatan menentukan bobot sesi LATE pada persentase hadir.
+    // ALPHA: 2x terlambat = 1x alpha, jadi tiap pasangan terlambat menghanguskan satu sesi hadir.
+    // TOLERANSI: tiap terlambat bernilai 0.5 sesi. MANUAL: terlambat dihitung penuh.
+    const lateCredit = (late) => {
+      if (setting.lateConversionPolicy === "ALPHA") return Math.ceil(late / 2);
+      if (setting.lateConversionPolicy === "TOLERANSI") return late * 0.5;
+      return late;
+    };
+    const attendancePercent = (present, late, total) =>
+      total > 0 ? Math.round(((present + lateCredit(late)) / total) * 1000) / 10 : 0;
+
+    // Data lama banyak yang kelasId-nya null, jadi record per mahasiswa terdaftar
+    // tetap dihitung agar halaman tidak kosong.
+    const records = mahasiswaIds.length
+      ? await prisma.attendance.findMany({
+          where: {
+            mahasiswaId: { in: mahasiswaIds },
+            OR: [{ kelasId: id }, { kelasId: null }],
+          },
+          select: {
+            id: true,
+            mahasiswaId: true,
+            date: true,
+            pertemuanKe: true,
+            status: true,
+            isLocationValid: true,
+            latitude: true,
+            longitude: true,
+            checkIn: true,
+          },
+          orderBy: [{ date: "asc" }, { pertemuanKe: "asc" }],
+        })
+      : [];
+
+    // ── Sesi: satu tanggal + pertemuan (bila ada) ────────────────────────────
+    const sessionMap = new Map();
+    for (const record of records) {
+      const dateKey = record.date.toISOString().slice(0, 10);
+      const key = `${dateKey}#${record.pertemuanKe ?? 0}`;
+      if (!sessionMap.has(key)) {
+        sessionMap.set(key, {
+          key,
+          date: dateKey,
+          pertemuanKe: record.pertemuanKe ?? null,
+          records: [],
+        });
+      }
+      sessionMap.get(key).records.push(record);
+    }
+
+    const sessions = [...sessionMap.values()]
+      .filter((session) => session.records.length >= (roster.length > 3 ? 2 : 1))
+      .sort((a, b) => (a.date === b.date ? (a.pertemuanKe ?? 0) - (b.pertemuanKe ?? 0) : a.date.localeCompare(b.date)))
+      .map((session, index) => {
+        let present = 0;
+        let late = 0;
+        let absent = 0;
+        let izin = 0;
+        let sakit = 0;
+        for (const record of session.records) {
+          if (record.status === "PRESENT") present += 1;
+          else if (record.status === "LATE") late += 1;
+          else if (record.status === "ABSENT") absent += 1;
+          else if (record.status === "IZIN") izin += 1;
+          else if (record.status === "SAKIT") sakit += 1;
+        }
+        const total = session.records.length;
+        return {
+          key: session.key,
+          urutan: index + 1,
+          date: session.date,
+          pertemuanKe: session.pertemuanKe,
+          present,
+          late,
+          absent,
+          izin,
+          sakit,
+          total,
+          percent: attendancePercent(present, late, total),
+        };
+      });
+
+    // ── Distribusi status keseluruhan ───────────────────────────────────────
+    const distribution = [
+      { status: "PRESENT", label: "Hadir", count: 0 },
+      { status: "LATE", label: "Terlambat", count: 0 },
+      { status: "IZIN", label: "Izin", count: 0 },
+      { status: "SAKIT", label: "Sakit", count: 0 },
+      { status: "ABSENT", label: "Alpa", count: 0 },
+    ];
+    for (const record of records) {
+      const item = distribution.find((d) => d.status === record.status);
+      if (item) item.count += 1;
+    }
+    const totalRecords = records.length;
+    const distributionWithPercent = distribution.map((item) => ({
+      ...item,
+      percent: totalRecords > 0 ? Math.round((item.count / totalRecords) * 1000) / 10 : 0,
+    }));
+
+    // ── Per mahasiswa ──────────────────────────────────────────────────────
+    const perStudent = roster.map((mhs) => {
+      const own = records.filter((record) => record.mahasiswaId === mhs.id);
+      const present = own.filter((r) => r.status === "PRESENT").length;
+      const late = own.filter((r) => r.status === "LATE").length;
+      const absent = own.filter((r) => r.status === "ABSENT").length;
+      const izin = own.filter((r) => r.status === "IZIN").length;
+      const sakit = own.filter((r) => r.status === "SAKIT").length;
+      const total = own.length;
+      const attended = Math.round((present + lateCredit(late)) * 10) / 10;
+      const percent = attendancePercent(present, late, total);
+      // Ketepatan waktu sengaja tetap memakai hadir murni agar tidak terdilusi kebijakan konversi.
+      const onTimePercent = total > 0 ? Math.round((present / total) * 1000) / 10 : 0;
+
+      return {
+        id: mhs.id,
+        nim: mhs.nim,
+        name: mhs.name,
+        total,
+        present,
+        late,
+        absent,
+        izin,
+        sakit,
+        attended,
+        percent,
+        onTimePercent,
+        atRisk: total > 0 && percent < minPercent,
+        absentRecordIds: own.filter((r) => r.status === "ABSENT").map((r) => r.id),
+      };
+    });
+
+    const studentsWithData = perStudent.filter((s) => s.total > 0);
+    const avgAttendancePercent = studentsWithData.length
+      ? Math.round(
+          (studentsWithData.reduce((sum, s) => sum + s.percent, 0) / studentsWithData.length) * 10
+        ) / 10
+      : 0;
+    const avgOnTimePercent = studentsWithData.length
+      ? Math.round(
+          (studentsWithData.reduce((sum, s) => sum + s.onTimePercent, 0) / studentsWithData.length) * 10
+        ) / 10
+      : 0;
+
+    const atRiskStudents = perStudent.filter((s) => s.atRisk);
+    // Ambang kritis = 10 poin di bawah ambang UAS, sama dengan label di tabel Statistik Kelas.
+    const criticalStudents = perStudent.filter(
+      (s) => s.total > 0 && s.percent < minPercent - 10
+    );
+    const perfectStudents = perStudent.filter((s) => s.total > 0 && s.absent === 0 && s.percent === 100);
+
+    // ── Kepatuhan geolokasi ─────────────────────────────────────────────────
+    const located = records.filter((r) => r.isLocationValid !== false && r.latitude !== null);
+    const validLocation = located.filter((r) => r.isLocationValid).length;
+
+    return res.json({
+      success: true,
+      data: {
+        kelas: {
+          id: kelas.id,
+          kode: kelas.kode,
+          nama: kelas.nama,
+          dosen: kelas.dosen,
+          jadwals,
+        },
+        pengaturan: {
+          minAttendancePercent: setting.minAttendancePercent,
+          toleranceMinutes: setting.toleranceMinutes,
+          lateConversionPolicy: setting.lateConversionPolicy,
+          geofenceRadius: setting.geofenceRadius,
+          geofenceLatitude: setting.geofenceLatitude,
+          geofenceLongitude: setting.geofenceLongitude,
+          maxAlphaSessions: setting.maxAlphaSessions,
+          qrIntervalSeconds: setting.qrIntervalSeconds,
+        },
+        summary: {
+          totalStudents: roster.length,
+          studentsWithData: studentsWithData.length,
+          totalSessions: sessions.length,
+          totalRecords,
+          present: distribution[0].count,
+          late: distribution[1].count,
+          izin: distribution[2].count,
+          sakit: distribution[3].count,
+          absent: distribution[4].count,
+          avgAttendancePercent,
+          avgOnTimePercent,
+          atRiskCount: atRiskStudents.length,
+          criticalCount: criticalStudents.length,
+          perfectCount: perfectStudents.length,
+          locationCompliancePercent:
+            located.length > 0 ? Math.round((validLocation / located.length) * 1000) / 10 : 0,
+          locationValidCount: validLocation,
+          locationTotalCount: located.length,
+        },
+        sessions,
+        distribution: distributionWithPercent,
+        students: perStudent,
+      },
+    });
+  } catch (err) {
+    console.error("[KELAS] GET /:id/statistik error:", err);
+    return res.status(500).json({ success: false, message: "Gagal memuat statistik kelas: " + err.message });
+  }
+});
 
 // ─── GET /api/kelas/:id/attendance ──────────────────────────────────────────
 // Mengambil data absensi mahasiswa kelas untuk tanggal atau pertemuan tertentu

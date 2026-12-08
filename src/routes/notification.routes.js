@@ -228,28 +228,9 @@ router.post("/", createNotifValidation, async (req, res) => {
       if (req.user.role !== "ADMIN" && kelas.dosenId !== req.user.id) {
         return res.status(403).json({ success: false, message: "Anda tidak memiliki akses ke kelas ini." });
       }
-
-      const result = await notifyKelasStudents({
-        kelasId,
-        sender: sender || req.user.username || "Dosen",
-        title,
-        categoryTag: categoryTag || `${kelas.nama} • Pengumuman`,
-        body: bodyText,
-        type: type || "DOSEN",
-        timeSchedule,
-        classMode,
-        roomLocation,
-        actionLabel,
-        actionUrl,
-      });
-
-      return res.status(201).json({
-        success: true,
-        message: `Notifikasi berhasil dikirim ke ${result.count} mahasiswa.`,
-        data: { sentCount: result.count },
-      });
     }
 
+    // Target tunggal diprioritaskan: kelasId hanya dipakai sebagai konteks/validasi akses.
     if (mahasiswaId) {
       const created = await createStudentNotification({
         mahasiswaId,
@@ -269,6 +250,33 @@ router.post("/", createNotifValidation, async (req, res) => {
         success: true,
         message: "Notifikasi berhasil dikirim.",
         data: formatNotification(created),
+      });
+    }
+
+    if (kelasId) {
+      const kelas = await prisma.kelas.findUnique({
+        where: { id: kelasId },
+        select: { nama: true },
+      });
+
+      const result = await notifyKelasStudents({
+        kelasId,
+        sender: sender || req.user.username || "Dosen",
+        title,
+        categoryTag: categoryTag || `${kelas?.nama || "Kelas"} • Pengumuman`,
+        body: bodyText,
+        type: type || "DOSEN",
+        timeSchedule,
+        classMode,
+        roomLocation,
+        actionLabel,
+        actionUrl,
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: `Notifikasi berhasil dikirim ke ${result.count} mahasiswa.`,
+        data: { sentCount: result.count },
       });
     }
 

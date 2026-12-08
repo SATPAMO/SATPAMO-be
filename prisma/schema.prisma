@@ -70,6 +70,7 @@ model Kelas {
   mahasiswas    KelasMahasiswa[]
   attendances   Attendance[]
   notifications Notification[]
+  pengaturan    PengaturanKuota?
 
   @@map("kelas")
 }
@@ -203,4 +204,48 @@ model Notification {
 enum NotificationType {
   SISTEM
   DOSEN
+}
+
+// ─────────────────────────────────────────────
+// PengaturanKuota — Aturan kehadiran per kelas
+// ─────────────────────────────────────────────
+model PengaturanKuota {
+  id                    String   @id @default(cuid())
+  kelasId               String   @unique
+  minAttendancePercent  Int      @default(75)
+  toleranceMinutes      Int      @default(15)
+  lateConversionPolicy  String   @default("ALPHA")
+  maxAlphaSessions      Int      @default(3)
+  suratDokterMaxDays    Int      @default(3)
+  notifyCritical        Boolean  @default(true)
+  notifyWaliBaak        Boolean  @default(false)
+  geofenceRadius        Int      @default(100)
+  geofenceLatitude      Float    @default(-7.9683715)
+  geofenceLongitude     Float    @default(112.5925326)
+  qrIntervalSeconds     Int      @default(30)
+  deviceFingerprinting  Boolean  @default(false)
+  updatedBy             String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  kelas                 Kelas    @relation(fields: [kelasId], references: [id], onDelete: Cascade)
+
+  @@map("pengaturan_kuota")
+}
+
+// ─────────────────────────────────────────────
+// PengaturanKuotaAudit — Riwayat perubahan setting per kelas
+// ─────────────────────────────────────────────
+model PengaturanKuotaAudit {
+  id        String   @id @default(cuid())
+  kelasId   String
+  actorId   String?
+  actorName String?
+  field     String
+  oldValue  String?
+  newValue  String?
+  createdAt DateTime @default(now())
+
+  @@index([kelasId, createdAt])
+  @@map("pengaturan_kuota_audit")
 }

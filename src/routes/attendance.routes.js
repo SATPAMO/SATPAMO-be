@@ -1,7 +1,7 @@
 const express = require("express");
 const { body, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
-const { authenticate } = require("../middleware/auth");
+const { authenticate, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
 
@@ -11,21 +11,26 @@ const {
   createStudentNotification,
   notifyKelasStudents,
 } = require("../services/notification.service");
+const {
+  getToleranceMinutes,
+  getQrIntervalSeconds,
+} = require("../lib/pengaturanKuota");
 
 // ─── GET /api/attendance/session/geofence ─────────────────────────────────
 // Mengambil status geofence aktif yang disetel dosen (Public / Mahasiswa & Dosen)
-router.get("/session/geofence", (req, res) => {
+router.get("/session/geofence", async (req, res) => {
   const { kelasId } = req.query;
   const session = getActiveGeofence(kelasId);
+  const qrIntervalSeconds = await getQrIntervalSeconds(kelasId);
   return res.json({
     success: true,
-    data: session,
+    data: { ...session, qrIntervalSeconds },
   });
 });
 
 // ─── POST /api/attendance/session/geofence ────────────────────────────────
 // Mengatur switch aktif/nonaktif, radius geofence, dan token QR/PIN dari web dosen
-router.post("/session/geofence", async (req, res) => {
+router.post("/session/geofence", authenticate, requireRole("ADMIN", "DOSEN"), async (req, res) => {
   const { kelasId, isActive, radius, latitude, longitude, ruangan, pin, qrNonce, qrTimestamp, kelasNama } = req.body;
   const prev = getActiveGeofence(kelasId);
   const updated = setActiveGeofence({
@@ -129,8 +134,11 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
         }
 
         if (parsedQr.timestamp) {
+          const qrKelasRef = parsedQr.kelasId ? String(parsedQr.kelasId) : kelasId || null;
+          const qrIntervalSeconds = await getQrIntervalSeconds(qrKelasRef);
+          const ttlMs = Math.max(60, qrIntervalSeconds * 4) * 1000;
           const ageMs = Date.now() - Number(parsedQr.timestamp);
-          if (isNaN(ageMs) || ageMs > 15 * 60 * 1000) {
+          if (isNaN(ageMs) || ageMs > ttlMs) {
             return res.status(400).json({
               success: false,
               message: "Kode QR sudah kedaluwarsa. Minta dosen memperbarui QR di layar.",
@@ -282,7 +290,8 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
         const [jmH, jmM] = jadwal.jamMulai.split(":").map((n) => parseInt(n, 10));
         if (!isNaN(jmH) && !isNaN(jmM)) {
           const startMin = jmH * 60 + jmM;
-          if (currentMinutesWIB > startMin + 15) {
+          const toleranceMinutes = await getToleranceMinutes(resolvedKelasId);
+          if (currentMinutesWIB > startMin + toleranceMinutes) {
             status = "LATE";
           }
         }
@@ -435,7 +444,7 @@ router.post("/check-in", checkInValidation, async (req, res) => {
     const aiResult = await verifySelfieWithGemini(photo);
 
     // 5. Tentukan Status Kehadiran
-    // Waktu toleransi jam masuk (batas jam 08:15 WIB, timezone-aware)
+    // Bandingkan jam check-in WIB dengan jam mulai jadwal kelas + toleransi setting.
     const timeParts = new Intl.DateTimeFormat("id-ID", {
       timeZone: "Asia/Jakarta",
       hour: "numeric",
@@ -444,7 +453,28 @@ router.post("/check-in", checkInValidation, async (req, res) => {
     }).formatToParts(now);
     const currentHourWIB = parseInt(timeParts.find((p) => p.type === "hour")?.value || "0", 10);
     const currentMinuteWIB = parseInt(timeParts.find((p) => p.type === "minute")?.value || "0", 10);
-    const isPastCutoff = currentHourWIB > 8 || (currentHourWIB === 8 && currentMinuteWIB > 15);
+    const currentMinutesWIB = currentHourWIB * 60 + currentMinuteWIB;
+
+    const HARI_MAP = ["MINGGU", "SENIN", "SELASA", "RABU", "KAMIS", "JUMAT", "SABTU"];
+    const toleranceMinutes = await getToleranceMinutes(kelasId);
+
+    let isPastCutoff = false;
+    if (kelasId) {
+      const jakartaDayIndex = new Date(
+        now.toLocaleString("en-US", { timeZone: "Asia/Jakarta" })
+      ).getDay();
+      const todayHari = HARI_MAP[jakartaDayIndex];
+      const jadwal = await prisma.jadwalKelas.findFirst({
+        where: { kelasId, hari: todayHari },
+      });
+
+      if (jadwal?.jamMulai) {
+        const [jmH, jmM] = jadwal.jamMulai.split(":").map((n) => parseInt(n, 10));
+        if (!isNaN(jmH) && !isNaN(jmM)) {
+          isPastCutoff = currentMinutesWIB > jmH * 60 + jmM + toleranceMinutes;
+        }
+      }
+    }
 
     let status = "PRESENT";
     if (aiResult.verdict === "REJECTED") {
@@ -686,13 +716,15 @@ router.get("/", async (req, res) => {
   }
 });
 
-// â”€â”€â”€ POST /api/attendance â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── POST /api/attendance ─────────────────────────────────────────────────────
 const createValidation = [
   body("mahasiswaId").notEmpty().withMessage("mahasiswaId wajib diisi"),
   body("date").isISO8601().withMessage("Format tanggal tidak valid (YYYY-MM-DD)"),
   body("status")
-    .isIn(["PRESENT", "LATE", "ABSENT", "IZIN"])
-    .withMessage("Status harus PRESENT, LATE, ABSENT, atau IZIN"),
+    .isIn(["PRESENT", "LATE", "ABSENT", "IZIN", "SAKIT"])
+    .withMessage("Status harus PRESENT, LATE, ABSENT, IZIN, atau SAKIT"),
+  body("kelasId").optional({ nullable: true }).isString(),
+  body("pertemuanKe").optional({ nullable: true }).isInt(),
   body("checkIn").optional().isISO8601(),
   body("checkOut").optional().isISO8601(),
 ];
@@ -703,42 +735,91 @@ router.post("/", createValidation, async (req, res) => {
     return res.status(400).json({ success: false, errors: errors.array() });
   }
 
-  const { mahasiswaId, date, checkIn, checkOut, status, notes } = req.body;
+  const { mahasiswaId, date, checkIn, checkOut, status, notes, kelasId, pertemuanKe } = req.body;
+
+  if (req.user.role === "MAHASISWA") {
+    if (mahasiswaId !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: "Anda hanya dapat mencatat pengajuan untuk akun Anda sendiri.",
+      });
+    }
+    if (!["IZIN", "SAKIT"].includes(status)) {
+      return res.status(403).json({
+        success: false,
+        message: "Mahasiswa hanya dapat mengajukan status IZIN atau SAKIT melalui endpoint ini.",
+      });
+    }
+  }
 
   try {
-    const record = await prisma.attendance.upsert({
+    let resolvedKelasId = null;
+    if (kelasId && kelasId !== "global") {
+      const kelasExists = await prisma.kelas.findUnique({
+        where: { id: String(kelasId) },
+        select: { id: true },
+      });
+      if (!kelasExists) {
+        return res.status(404).json({ success: false, message: "Kelas tidak ditemukan." });
+      }
+      resolvedKelasId = kelasExists.id;
+    }
+
+    const dateStr = String(date).slice(0, 10);
+    const targetDate = new Date(`${dateStr}T00:00:00.000Z`);
+    const parsedPertemuan = pertemuanKe ? parseInt(pertemuanKe, 10) : null;
+
+    const existing = await prisma.attendance.findFirst({
       where: {
-        mahasiswaId_date: {
-          mahasiswaId,
-          date: new Date(date),
-        },
-      },
-      update: {
-        checkIn: checkIn ? new Date(checkIn) : undefined,
-        checkOut: checkOut ? new Date(checkOut) : undefined,
-        status,
-        notes,
-      },
-      create: {
         mahasiswaId,
-        date: new Date(date),
-        checkIn: checkIn ? new Date(checkIn) : null,
-        checkOut: checkOut ? new Date(checkOut) : null,
-        status,
-        notes,
-      },
-      include: {
-        mahasiswa: { select: { nim: true, name: true, jurusan: true, semester: true } },
+        date: targetDate,
+        kelasId: resolvedKelasId,
       },
     });
+
+    let record;
+    if (existing) {
+      record = await prisma.attendance.update({
+        where: { id: existing.id },
+        data: {
+          ...(checkIn !== undefined && { checkIn: checkIn ? new Date(checkIn) : null }),
+          ...(checkOut !== undefined && { checkOut: checkOut ? new Date(checkOut) : null }),
+          ...(parsedPertemuan !== null && { pertemuanKe: parsedPertemuan }),
+          status,
+          notes,
+        },
+        include: {
+          mahasiswa: { select: { nim: true, name: true, jurusan: true, semester: true } },
+          kelas: { select: { id: true, kode: true, nama: true } },
+        },
+      });
+    } else {
+      record = await prisma.attendance.create({
+        data: {
+          mahasiswaId,
+          kelasId: resolvedKelasId,
+          pertemuanKe: parsedPertemuan,
+          date: targetDate,
+          checkIn: checkIn ? new Date(checkIn) : null,
+          checkOut: checkOut ? new Date(checkOut) : null,
+          status,
+          notes: notes || null,
+        },
+        include: {
+          mahasiswa: { select: { nim: true, name: true, jurusan: true, semester: true } },
+          kelas: { select: { id: true, kode: true, nama: true } },
+        },
+      });
+    }
 
     if (status === "IZIN" || status === "SAKIT") {
       createStudentNotification({
         mahasiswaId,
+        kelasId: resolvedKelasId,
         sender: "Sistem",
-        title: "Pengajuan Izin Diterima",
+        title: `Pengajuan ${status === "SAKIT" ? "Sakit" : "Izin"} Diterima`,
         categoryTag: "PENGAJUAN IZIN",
-        body: `Permohonan ${status === "SAKIT" ? "sakit" : "izin"} tanggal ${date} telah dicatat${notes ? `: ${notes}` : "."}`,
+        body: `Permohonan ${status === "SAKIT" ? "sakit" : "izin"}${record.kelas?.nama ? ` untuk ${record.kelas.nama}` : ""} tanggal ${dateStr} telah dicatat${notes ? `: ${notes}` : "."}`,
         type: "SISTEM",
       }).catch((err) => console.error("[NOTIFICATION] izin trigger error:", err));
     }
