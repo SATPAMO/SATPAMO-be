@@ -2,6 +2,7 @@ const express = require("express");
 const { body, query, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
 const { authenticate } = require("../middleware/auth");
+const { normalizeEmail } = require("../lib/activation");
 
 const router = express.Router();
 
@@ -22,7 +23,8 @@ router.get("/public", async (_req, res) => {
 
 // ─── POST /api/mahasiswa/import-csv ──────────────────────────────────────────
 // Import daftar mahasiswa dari CSV ke database master (upsert)
-// Body: { students: [{ nim, name, email?, jurusan, semester }] }
+// Body: { students: [{ nim, name, jurusan, semester }] }
+// Email pribadi tidak diterima dari import — diisi mahasiswa saat aktivasi.
 router.post("/import-csv", authenticate, async (req, res) => {
   const { students } = req.body;
 
@@ -40,7 +42,8 @@ router.post("/import-csv", authenticate, async (req, res) => {
     const name = String(s.name || s.nama || "").trim();
     const jurusan = String(s.jurusan || "").trim();
     const semester = parseInt(s.semester) || 1;
-    const email = s.email ? String(s.email).trim().toLowerCase() : null;
+    // Email diabaikan — diisi sendiri oleh mahasiswa saat aktivasi.
+    const email = null;
 
     if (!nim || !name || !jurusan) {
       results.errors.push({ nim, reason: "NIM, Nama, dan Jurusan wajib diisi." });
@@ -51,14 +54,13 @@ router.post("/import-csv", authenticate, async (req, res) => {
       const existing = await prisma.mahasiswa.findUnique({ where: { nim } });
 
       if (existing) {
-        // Update data tapi jangan timpa password yang sudah ada
+        // Update data tapi jangan timpa password & email yang sudah diisi mahasiswa
         await prisma.mahasiswa.update({
           where: { nim },
           data: {
             name,
             jurusan,
             semester,
-            ...(email && email !== existing.email ? { email } : {}),
           },
         });
         results.updated++;
@@ -281,7 +283,6 @@ const createValidation = [
   body("semester")
     .isInt({ min: 1, max: 14 })
     .withMessage("Semester harus antara 1-14"),
-  body("email").optional().isEmail().normalizeEmail(),
 ];
 
 router.post("/", createValidation, async (req, res) => {
@@ -290,7 +291,7 @@ router.post("/", createValidation, async (req, res) => {
     return res.status(400).json({ success: false, errors: errors.array() });
   }
 
-  const { nim, name, email, jurusan, semester } = req.body;
+  const { nim, name, jurusan, semester } = req.body;
 
   try {
     const existing = await prisma.mahasiswa.findUnique({ where: { nim } });
@@ -302,7 +303,7 @@ router.post("/", createValidation, async (req, res) => {
     }
 
     const mahasiswa = await prisma.mahasiswa.create({
-      data: { nim, name, email: email || null, jurusan, semester: parseInt(semester) },
+      data: { nim, name, jurusan, semester: parseInt(semester) },
     });
 
     return res.status(201).json({
@@ -321,11 +322,37 @@ router.put("/:id", async (req, res) => {
   const { name, email, jurusan, semester } = req.body;
 
   try {
+    const target = await prisma.mahasiswa.findUnique({
+      where: { id: req.params.id },
+      select: { email: true },
+    });
+
+    if (!target) {
+      return res.status(404).json({ success: false, message: "Mahasiswa tidak ditemukan." });
+    }
+
+    // Email hanya boleh diisi bila masih kosong; tidak boleh menimpa email
+    // yang sudah diklaim mahasiswa saat aktivasi.
+    let emailPatch = {};
+    if (email !== undefined && email !== null && email !== "") {
+      if (target.email) {
+        return res.status(409).json({
+          success: false,
+          message: "Email mahasiswa sudah terisi dan tidak dapat diubah dari panel ini.",
+        });
+      }
+      const normalized = normalizeEmail(email);
+      if (!normalized.ok) {
+        return res.status(400).json({ success: false, message: normalized.reason });
+      }
+      emailPatch = { email: normalized.email };
+    }
+
     const mahasiswa = await prisma.mahasiswa.update({
       where: { id: req.params.id },
       data: {
         ...(name && { name }),
-        ...(email !== undefined && { email }),
+        ...emailPatch,
         ...(jurusan && { jurusan }),
         ...(semester && { semester: parseInt(semester) }),
       },

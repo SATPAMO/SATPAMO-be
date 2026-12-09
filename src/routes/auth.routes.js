@@ -4,19 +4,19 @@ const jwt = require("jsonwebtoken");
 const { body, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
 const { authenticate } = require("../middleware/auth");
-const { sendActivationEmail } = require("../services/email.service");
+const { sendActivationEmail, sendVerificationEmail } = require("../services/email.service");
+const rateLimit = require("../lib/rateLimit");
+const {
+  normalizeEmail,
+  isActivated,
+  maskEmail,
+  maskName,
+  createVerifyEmailToken,
+  buildVerifyEmailUrl,
+  TOKEN_TYPE_VERIFY_EMAIL,
+} = require("../lib/activation");
 
 const router = express.Router();
-
-/**
- * Masking email untuk privasi (contoh: budi@gmail.com -> b***i@gmail.com)
- */
-function maskEmail(email) {
-  if (!email || !email.includes("@")) return email;
-  const [user, domain] = email.split("@");
-  if (user.length <= 2) return `${user[0]}***@${domain}`;
-  return `${user[0]}***${user[user.length - 1]}@${domain}`;
-}
 
 // ─── Validation rules ────────────────────────────────────────────────────────
 
@@ -45,6 +45,21 @@ const loginValidation = [
   body("email").optional().isEmail().normalizeEmail().withMessage("Format email tidak valid"),
   body("password").notEmpty().withMessage("Password tidak boleh kosong"),
 ];
+
+// Rate limit: 10 percobaan aktivasi per 15 menit, per NIM maupun per IP.
+const ACTIVATION_MAX_ATTEMPTS = 10;
+const ACTIVATION_WINDOW_MS = 15 * 60 * 1000;
+const VERIFY_MAX_ATTEMPTS = 20;
+const VERIFY_WINDOW_MS = 15 * 60 * 1000;
+
+function tooManyAttempts(res, retryAfterMs) {
+  const minutes = Math.max(1, Math.ceil(retryAfterMs / 60000));
+  return res.status(429).json({
+    success: false,
+    message: `Terlalu banyak percobaan. Coba lagi dalam ${minutes} menit.`,
+    retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
+  });
+}
 
 // ─── Helper: generate JWT ────────────────────────────────────────────────────
 
@@ -142,7 +157,7 @@ router.post(
       }
 
       // Cek apakah akun sudah aktif (sudah punya password)
-      if (mahasiswa.password && mahasiswa.password.trim() !== "") {
+      if (isActivated(mahasiswa)) {
         return res.status(400).json({
           success: false,
           message: "Akun dengan NIM ini sudah aktif. Silakan langsung login.",
@@ -160,9 +175,14 @@ router.post(
           });
         }
 
+        const normalized = normalizeEmail(email);
+        if (!normalized.ok) {
+          return res.status(400).json({ success: false, message: normalized.reason });
+        }
+
         // Cek apakah email sudah digunakan mahasiswa lain
         const existingEmail = await prisma.mahasiswa.findFirst({
-          where: { email: email.toLowerCase(), NOT: { nim: cleanNim } },
+          where: { email: normalized.email, NOT: { nim: cleanNim } },
         });
 
         if (existingEmail) {
@@ -172,12 +192,23 @@ router.post(
           });
         }
 
+        const dosenOwner = await prisma.dosen.findFirst({
+          where: { email: normalized.email },
+          select: { username: true },
+        });
+        if (dosenOwner) {
+          return res.status(409).json({
+            success: false,
+            message: "Email ini sudah terpakai sebagai akun dosen/admin. Gunakan email lain.",
+          });
+        }
+
         await prisma.mahasiswa.update({
           where: { nim: cleanNim },
-          data: { email: email.toLowerCase() },
+          data: { email: normalized.email },
         });
 
-        targetEmail = email.toLowerCase();
+        targetEmail = normalized.email;
       }
 
       // Generate token aktivasi berjangka 24 jam
@@ -381,8 +412,69 @@ router.post(
   }
 );
 
+// Aktivasi akun mahasiswa: validasi NIM & Nama dengan database master,
+// lalu mahasiswa mengisi email pribadi + password sendiri.
+// ─── POST /api/auth/check-nim ─────────────────────────────────────────────────
+// Langkah 1 aktivasi: verifikasi NIM ada di database akademik.
+router.post(
+  "/check-nim",
+  [
+    body("nim").trim().notEmpty().withMessage("NIM wajib diisi"),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    const nim = String(req.body.nim).trim();
+    const limiter = rateLimit.hit(
+      `check-nim:${nim}:${req.ip}`,
+      ACTIVATION_MAX_ATTEMPTS,
+      ACTIVATION_WINDOW_MS
+    );
+    if (!limiter.allowed) return tooManyAttempts(res, limiter.retryAfterMs);
+
+    try {
+      const mahasiswa = await prisma.mahasiswa.findUnique({
+        where: { nim },
+        select: { nim: true, name: true, email: true, password: true },
+      });
+
+      if (!mahasiswa) {
+        return res.status(404).json({
+          success: false,
+          message: `NIM ${nim} belum terdaftar di database akademik. Silakan hubungi dosen/admin.`,
+        });
+      }
+
+      if (isActivated(mahasiswa)) {
+        return res.status(409).json({
+          success: false,
+          code: "ALREADY_ACTIVATED",
+          message: "Akun dengan NIM ini sudah aktif. Silakan langsung login.",
+        });
+      }
+
+      return res.json({
+        success: true,
+        message: "NIM ditemukan.",
+        data: {
+          nim: mahasiswa.nim,
+          maskedName: maskName(mahasiswa.name),
+          emailRegistered: Boolean(mahasiswa.email),
+          maskedEmail: mahasiswa.email ? maskEmail(mahasiswa.email) : null,
+        },
+      });
+    } catch (err) {
+      console.error("[AUTH] Check-nim error:", err);
+      return res.status(500).json({ success: false, message: "Terjadi kesalahan server." });
+    }
+  }
+);
+
 // ─── POST /api/auth/register-mahasiswa ───────────────────────────────────────
-// Aktivasi akun mahasiswa: validasi NIM & Nama dengan database master
+// Langkah 2 aktivasi: cocokkan nama, klaim email pribadi, buat password.
 router.post("/register-mahasiswa", async (req, res) => {
   const { nim, name, email, password } = req.body;
 
@@ -393,6 +485,11 @@ router.post("/register-mahasiswa", async (req, res) => {
     });
   }
 
+  const normalized = normalizeEmail(email);
+  if (!normalized.ok) {
+    return res.status(400).json({ success: false, message: normalized.reason });
+  }
+
   if (password.length < 6) {
     return res.status(400).json({
       success: false,
@@ -400,10 +497,18 @@ router.post("/register-mahasiswa", async (req, res) => {
     });
   }
 
+  const cleanNim = String(nim).trim();
+  const limiter = rateLimit.hit(
+    `activate:${cleanNim}:${req.ip}`,
+    ACTIVATION_MAX_ATTEMPTS,
+    ACTIVATION_WINDOW_MS
+  );
+  if (!limiter.allowed) return tooManyAttempts(res, limiter.retryAfterMs);
+
   try {
     // 1. Cari mahasiswa berdasarkan NIM
     const mahasiswa = await prisma.mahasiswa.findUnique({
-      where: { nim: nim.trim() },
+      where: { nim: cleanNim },
     });
 
     if (!mahasiswa) {
@@ -424,35 +529,60 @@ router.post("/register-mahasiswa", async (req, res) => {
     }
 
     // 3. Cek apakah akun sudah aktif
-    if (mahasiswa.password && mahasiswa.password !== "") {
-      return res.status(400).json({
+    if (isActivated(mahasiswa)) {
+      return res.status(409).json({
         success: false,
+        code: "ALREADY_ACTIVATED",
         message: "Akun dengan NIM ini sudah pernah diaktivasi. Silakan langsung login.",
       });
     }
 
-    // 4. Validasi email jika ada (cek duplikat)
-    if (email) {
-      const emailExists = await prisma.mahasiswa.findFirst({
-        where: { email: email.toLowerCase(), NOT: { nim: nim.trim() } },
+    // 4. Email tidak boleh dipakai mahasiswa lain
+    const emailOwner = await prisma.mahasiswa.findFirst({
+      where: { email: normalized.email, NOT: { nim: cleanNim } },
+      select: { nim: true },
+    });
+    if (emailOwner) {
+      return res.status(409).json({
+        success: false,
+        message: "Email sudah digunakan oleh mahasiswa lain. Gunakan email pribadi Anda yang lain.",
       });
-      if (emailExists) {
-        return res.status(409).json({
-          success: false,
-          message: "Email sudah digunakan oleh mahasiswa lain.",
-        });
-      }
     }
 
-    // 5. Hash password & aktivasi akun
+    // 5. Email tidak boleh menabrak email akun Dosen/Admin (login mengecek mahasiswa dulu)
+    const dosenOwner = await prisma.dosen.findFirst({
+      where: { email: normalized.email },
+      select: { username: true },
+    });
+    if (dosenOwner) {
+      return res.status(409).json({
+        success: false,
+        message: "Email ini sudah terpakai sebagai akun dosen/admin. Gunakan email lain.",
+      });
+    }
+
+    // 6. Hash password & klaim akun secara atomik (hanya jika masih belum berpassword)
     const hashedPassword = await bcrypt.hash(password, 12);
 
-    const updatedMahasiswa = await prisma.mahasiswa.update({
-      where: { nim: nim.trim() },
+    const claimed = await prisma.mahasiswa.updateMany({
+      where: { nim: cleanNim, password: "" },
       data: {
         password: hashedPassword,
-        ...(email && { email: email.toLowerCase() }),
+        email: normalized.email,
+        emailVerifiedAt: null,
       },
+    });
+
+    if (claimed.count === 0) {
+      return res.status(409).json({
+        success: false,
+        code: "ALREADY_ACTIVATED",
+        message: "Akun ini baru saja diaktivasi. Silakan langsung login.",
+      });
+    }
+
+    const updatedMahasiswa = await prisma.mahasiswa.findUnique({
+      where: { nim: cleanNim },
       select: {
         id: true,
         nim: true,
@@ -464,18 +594,115 @@ router.post("/register-mahasiswa", async (req, res) => {
       },
     });
 
+    // 7. Kirim email verifikasi kepemilikan inbox (non-blocking)
+    let emailVerification = "sent";
+    try {
+      const verifyToken = createVerifyEmailToken(updatedMahasiswa);
+      await sendVerificationEmail({
+        to: normalized.email,
+        name: updatedMahasiswa.name,
+        nim: updatedMahasiswa.nim,
+        verifyUrl: buildVerifyEmailUrl(verifyToken),
+      });
+    } catch (mailErr) {
+      emailVerification = "failed";
+      console.warn("[AUTH] Gagal mengirim email verifikasi:", mailErr.message);
+    }
+
     const token = signMahasiswaToken(updatedMahasiswa);
 
     return res.status(200).json({
       success: true,
-      message: "Akun berhasil diaktivasi. Selamat datang!",
-      data: { mahasiswa: updatedMahasiswa, token },
+      message:
+        emailVerification === "sent"
+          ? "Akun berhasil diaktivasi. Cek email Anda untuk verifikasi."
+          : "Akun berhasil diaktivasi, namun email verifikasi gagal dikirim.",
+      data: {
+        mahasiswa: updatedMahasiswa,
+        token,
+        emailVerification,
+      },
     });
   } catch (err) {
     console.error("[AUTH] Register-mahasiswa error:", err);
     return res.status(500).json({ success: false, message: "Terjadi kesalahan server." });
   }
 });
+
+// ─── POST /api/auth/verify-email ─────────────────────────────────────────────
+// Menandai email mahasiswa sudah terverifikasi (dipakai untuk reset password kelak).
+router.post(
+  "/verify-email",
+  [body("token").notEmpty().withMessage("Token verifikasi wajib disertakan")],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    const limiter = rateLimit.hit(`verify-email:${req.ip}`, VERIFY_MAX_ATTEMPTS, VERIFY_WINDOW_MS);
+    if (!limiter.allowed) return tooManyAttempts(res, limiter.retryAfterMs);
+
+    try {
+      const decoded = jwt.verify(req.body.token, process.env.JWT_SECRET);
+
+      if (decoded.type !== TOKEN_TYPE_VERIFY_EMAIL || !decoded.mahasiswaId) {
+        return res.status(400).json({
+          success: false,
+          message: "Token tidak valid untuk verifikasi email.",
+        });
+      }
+
+      const mahasiswa = await prisma.mahasiswa.findUnique({
+        where: { id: decoded.mahasiswaId },
+        select: { id: true, nim: true, name: true, email: true, emailVerifiedAt: true },
+      });
+
+      if (!mahasiswa) {
+        return res.status(404).json({ success: false, message: "Data mahasiswa tidak ditemukan." });
+      }
+
+      // Token lama tetap sah 24 jam meski email sudah diganti; tolak agar tidak salah tanda.
+      if (mahasiswa.email !== decoded.email) {
+        return res.status(400).json({
+          success: false,
+          message: "Email pada tautan sudah tidak berlaku. Silakan login dan minta verifikasi ulang.",
+        });
+      }
+
+      if (mahasiswa.emailVerifiedAt) {
+        return res.json({
+          success: true,
+          message: "Email sudah terverifikasi sebelumnya.",
+          data: { email: maskEmail(mahasiswa.email) },
+        });
+      }
+
+      await prisma.mahasiswa.update({
+        where: { id: mahasiswa.id },
+        data: { emailVerifiedAt: new Date() },
+      });
+
+      return res.json({
+        success: true,
+        message: "Email berhasil diverifikasi.",
+        data: { email: maskEmail(mahasiswa.email) },
+      });
+    } catch (err) {
+      if (err.name === "TokenExpiredError") {
+        return res.status(400).json({
+          success: false,
+          message: "Tautan verifikasi telah kedaluwarsa. Silakan minta verifikasi ulang.",
+        });
+      }
+      console.error("[AUTH] Verify-email error:", err);
+      return res.status(400).json({
+        success: false,
+        message: "Tautan verifikasi tidak valid.",
+      });
+    }
+  }
+);
 
 // ─── POST /api/auth/login ────────────────────────────────────────────────────
 // Login Mahasiswa (mobile): kirim { identifier: email ATAU nim, password }
@@ -502,7 +729,7 @@ router.post("/login", loginValidation, async (req, res) => {
         },
       });
 
-      if (mahasiswa && mahasiswa.password) {
+      if (mahasiswa && isActivated(mahasiswa)) {
         const passwordMatch = await bcrypt.compare(password, mahasiswa.password);
         if (passwordMatch) {
           const token = signMahasiswaToken(mahasiswa);
@@ -516,6 +743,16 @@ router.post("/login", loginValidation, async (req, res) => {
         } else {
           return res.status(401).json({ success: false, message: "NIM/Email atau password salah." });
         }
+      }
+
+      // Mahasiswa terdaftar tapi belum pernah aktivasi: arahkan ke halaman aktivasi,
+      // jangan jatuh ke pengecekan Dosen (yang akan selalu gagal).
+      if (mahasiswa) {
+        return res.status(403).json({
+          success: false,
+          code: "ACCOUNT_NOT_ACTIVATED",
+          message: "Akun Anda belum diaktivasi. Silakan aktivasi akun terlebih dahulu.",
+        });
       }
     }
 

@@ -41,6 +41,7 @@ model Mahasiswa {
   name       String
   email      String?          @unique
   password   String           @default("")
+  emailVerifiedAt DateTime?
   jurusan    String
   semester   Int              @default(1)
   createdAt  DateTime         @default(now())

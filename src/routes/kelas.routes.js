@@ -365,7 +365,9 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
           row.nama ||
           ""
       ).trim();
-      const email = row.email ? String(row.email).trim().toLowerCase() : null;
+      // Email sengaja diabaikan: email pribadi hanya diisi mahasiswa saat aktivasi,
+      // supaya dosen/importir tidak bisa mem-pre-fill lalu mengklaim email orang lain.
+      const email = null;
       const jurusan = String(row.jurusan || row.prodi || "").trim();
       const semester = parseInt(row.semester) || 1;
 
@@ -1085,7 +1087,8 @@ router.post("/:id/mahasiswa/import-csv", async (req, res) => {
       const name = String(s.name || s.nama || "").trim();
       const jurusan = String(s.jurusan || "").trim();
       const semester = parseInt(s.semester) || 1;
-      const email = s.email ? String(s.email).trim().toLowerCase() : null;
+      // Email diabaikan — diisi sendiri oleh mahasiswa saat aktivasi.
+      const email = null;
 
       if (!nim || !name || !jurusan) {
         summary.errors.push({ nim, reason: "NIM, Nama, dan Jurusan wajib diisi." });
