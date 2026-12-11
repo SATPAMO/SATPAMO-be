@@ -55,24 +55,46 @@ model Mahasiswa {
 }
 
 // ─────────────────────────────────────────────
-// Kelas — Mata Kuliah / Kelas yang diampu Dosen
+// MataKuliah — Master katalog mata kuliah
+// ─────────────────────────────────────────────
+model MataKuliah {
+  id        String   @id @default(cuid())
+  kode      String   @unique
+  nama      String
+  sks       Int      @default(3)
+  jurusan   String?
+  semester  Int?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  kelas     Kelas[]
+
+  @@map("mata_kuliah")
+}
+
+// ─────────────────────────────────────────────
+// Kelas — Kelas/kelas paralel dari mata kuliah yang diampu Dosen
 // ─────────────────────────────────────────────
 model Kelas {
-  id          String           @id @default(cuid())
-  kode        String           @unique
-  nama        String
-  deskripsi   String?
-  dosenId     String
-  createdAt   DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
+  id           String           @id @default(cuid())
+  kode         String           @unique
+  nama         String
+  deskripsi    String?
+  dosenId      String
+  mataKuliahId String?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
 
   dosen       Dosen            @relation(fields: [dosenId], references: [id], onDelete: Cascade)
+  mataKuliah  MataKuliah?      @relation(fields: [mataKuliahId], references: [id], onDelete: SetNull)
   jadwals       JadwalKelas[]
   mahasiswas    KelasMahasiswa[]
   attendances   Attendance[]
   notifications Notification[]
   pengaturan    PengaturanKuota?
+  sesi          SesiPresensi?
 
+  @@index([mataKuliahId])
   @@map("kelas")
 }
 
@@ -134,6 +156,8 @@ model Attendance {
   pertemuanKe     Int?
   notes           String?
   photo           String?          @db.MediumText
+  // Penanda foto tanpa memuat base64-nya; payload list/feed jadi ringan.
+  hasPhoto        Boolean          @default(false)
   latitude        Float?
   longitude       Float?
   distance        Float?
@@ -147,6 +171,7 @@ model Attendance {
 
   @@index([mahasiswaId, date])
   @@index([kelasId, date])
+  @@index([kelasId, date, pertemuanKe])
   @@map("attendances")
 }
 
@@ -249,4 +274,30 @@ model PengaturanKuotaAudit {
 
   @@index([kelasId, createdAt])
   @@map("pengaturan_kuota_audit")
+}
+
+// ─────────────────────────────────────────────
+// SesiPresensi — Status sesi presensi per kelas (persisten)
+// Menggantikan penyimpanan in-memory agar sesi tidak hilang saat server restart.
+// Token QR tidak disimpan karena selalu berotasi (ephemeral).
+// ─────────────────────────────────────────────
+model SesiPresensi {
+  id                  String    @id @default(cuid())
+  kelasId             String    @unique
+  isOpen              Boolean   @default(true)
+  isGeofenceActive    Boolean   @default(true)
+  radius              Int       @default(100)
+  latitude            Float     @default(-6.89042)
+  longitude           Float     @default(107.61031)
+  ruangan             String?
+  pin                 String?
+  closedAutomatically Boolean   @default(false)
+  closedAt            DateTime?
+  closedBy            String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  kelas               Kelas     @relation(fields: [kelasId], references: [id], onDelete: Cascade)
+
+  @@map("sesi_presensi")
 }

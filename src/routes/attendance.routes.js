@@ -1,11 +1,18 @@
 const express = require("express");
 const { body, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
-const { authenticate, requireRole } = require("../middleware/auth");
+const { authenticate, authenticateCheckIn, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
 
 const { validateLocation, getActiveGeofence, setActiveGeofence } = require("../lib/geofence");
+const {
+  evaluateSessionWindow,
+  formatMinutes,
+  getCheckInBlockReason,
+} = require("../lib/sessionWindow");
+const { syncSessionState } = require("../lib/sessionSweep");
+const { evaluateLocationMetadata } = require("../lib/locationGuard");
 const { verifySelfieWithGemini } = require("../services/gemini.service");
 const {
   createStudentNotification,
@@ -16,26 +23,104 @@ const {
   getQrIntervalSeconds,
 } = require("../lib/pengaturanKuota");
 
+/**
+ * Menentukan nomor pertemuan sesi hari ini untuk sebuah kelas.
+ * Sesi kelas baru hanya terjadi di hari jadwalnya, jadi tanggal yang telah
+ * dipakai sesi sebelumnya tidak boleh dipakai ulang. Dua kelas berbeda di hari
+ * yang sama tetap mendapat pertemuan masing-masing.
+ */
+async function resolvePertemuanKe(kelasId, date, requested) {
+  const requestedNum = parseInt(requested, 10);
+  if (!isNaN(requestedNum) && requestedNum > 0) return requestedNum;
+
+  const dateKey = date.toISOString().slice(0, 10);
+  const existing = await prisma.attendance.findMany({
+    where: { kelasId, date, pertemuanKe: { not: null } },
+    select: { pertemuanKe: true },
+    distinct: ["pertemuanKe"],
+    orderBy: { pertemuanKe: "asc" },
+  });
+
+  // Tanggal ini sudah punya sesi: presensi lanjutan menempel ke sesi tersebut.
+  if (existing.length > 0) {
+    return existing[existing.length - 1].pertemuanKe;
+  }
+
+  // Sesi pertama hari ini: lanjutkan nomor pertemuan terakhir kelas.
+  const maxPertemuan = await prisma.attendance.aggregate({
+    where: { kelasId },
+    _max: { pertemuanKe: true },
+  });
+  return (maxPertemuan._max.pertemuanKe || 0) + 1;
+}
+
+async function getAttendanceEligibility(mahasiswaId, kelasId) {
+  if (!kelasId || kelasId === "global") {
+    return { status: 403, message: "Pilih mata kuliah aktif untuk melakukan presensi." };
+  }
+
+  const kelas = await prisma.kelas.findUnique({
+    where: { id: kelasId },
+    select: { id: true },
+  });
+  if (!kelas) return { status: 404, message: "Mata kuliah presensi tidak ditemukan." };
+
+  const enrollment = await prisma.kelasMahasiswa.findUnique({
+    where: { kelasId_mahasiswaId: { kelasId, mahasiswaId } },
+    select: { id: true },
+  });
+  if (!enrollment) {
+    return { status: 403, message: "Anda belum terdaftar pada mata kuliah ini." };
+  }
+
+  if (getActiveGeofence(kelasId).sessionOpen !== true) {
+    return { status: 403, message: "Belum ada sesi presensi aktif untuk mata kuliah ini." };
+  }
+
+  return null;
+}
+
 // ─── GET /api/attendance/session/geofence ─────────────────────────────────
 // Mengambil status geofence aktif yang disetel dosen (Public / Mahasiswa & Dosen)
 router.get("/session/geofence", async (req, res) => {
   const { kelasId } = req.query;
-  const session = getActiveGeofence(kelasId);
   const qrIntervalSeconds = await getQrIntervalSeconds(kelasId);
+
+  // Sesi yang jadwalnya sudah lewat jam selesai langsung ditutup di sini,
+  // sehingga status yang dibaca klien tidak pernah basi walau sweep telat.
+  let session = getActiveGeofence(kelasId);
+  let sessionWindow = null;
+
+  if (kelasId && kelasId !== "global") {
+    const kelas = await prisma.kelas.findUnique({
+      where: { id: kelasId },
+      select: {
+        id: true,
+        nama: true,
+        jadwals: { select: { hari: true, jamMulai: true, jamSelesai: true } },
+      },
+    });
+
+    if (kelas) {
+      sessionWindow = evaluateSessionWindow(kelas.jadwals);
+      syncSessionState(kelas);
+      session = getActiveGeofence(kelasId);
+    }
+  }
+
   return res.json({
     success: true,
-    data: { ...session, qrIntervalSeconds },
+    data: { ...session, qrIntervalSeconds, sessionWindow },
   });
 });
 
 // ─── POST /api/attendance/session/geofence ────────────────────────────────
 // Mengatur switch aktif/nonaktif, radius geofence, dan token QR/PIN dari web dosen
 router.post("/session/geofence", authenticate, requireRole("ADMIN", "DOSEN"), async (req, res) => {
-  const { kelasId, isActive, radius, latitude, longitude, ruangan, pin, qrNonce, qrTimestamp, kelasNama } = req.body;
-  const prev = getActiveGeofence(kelasId);
-  const updated = setActiveGeofence({
+  const {
     kelasId,
     isActive,
+    sessionOpen,
     radius,
     latitude,
     longitude,
@@ -44,28 +129,92 @@ router.post("/session/geofence", authenticate, requireRole("ADMIN", "DOSEN"), as
     qrNonce,
     qrTimestamp,
     kelasNama,
-  });
+    pertemuanKe,
+  } = req.body;
+  const prev = getActiveGeofence(kelasId);
+  const reopenSession = sessionOpen === true && prev.sessionOpen === false;
 
-  if (updated.isActive && kelasId && kelasId !== "global" && (!prev.isActive || isActive === true)) {
-    notifyKelasStudents({
+  try {
+    // Setiap kali sesi dibuka ulang hari ini, tentukan pertemuan aktif agar
+    // pertemuan pertama dan kedua di tanggal yang sama dihitung terpisah.
+    const todayWIB = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(new Date());
+    const resolvedPertemuan = kelasId && kelasId !== "global"
+      ? await resolvePertemuanKe(kelasId, new Date(`${todayWIB}T00:00:00.000Z`), pertemuanKe)
+      : (pertemuanKe ? parseInt(pertemuanKe, 10) : undefined);
+
+    // Dosen tidak boleh membuka sesi untuk kelas yang jadwalnya hari ini sudah selesai.
+    if (sessionOpen === true && kelasId && kelasId !== "global") {
+      const jadwals = await prisma.jadwalKelas.findMany({
+        where: { kelasId },
+        select: { hari: true, jamMulai: true, jamSelesai: true },
+      });
+      const window = evaluateSessionWindow(jadwals);
+      if (window.status === "CLOSED") {
+        return res.status(400).json({
+          success: false,
+          message: `Sesi presensi tidak dapat dibuka: jadwal kelas hari ini sudah berakhir pukul ${formatMinutes(
+            window.endMinutes
+          )} WIB.`,
+          data: window,
+        });
+      }
+    }
+
+    const updated = setActiveGeofence({
       kelasId,
-      sender: "Sistem",
-      title: `Sesi Presensi ${kelasNama || "Kelas"} Dibuka`,
-      categoryTag: "SESI PRESENSI AKTIF",
-      body: `Sesi presensi${ruangan ? ` di ${ruangan}` : ""} sudah dibuka oleh dosen. Segera lakukan scan QR atau selfie check-in.`,
-      type: "SISTEM",
-      roomLocation: updated.ruangan || null,
-      skipRecentMinutes: 30,
-    }).catch((err) => console.error("[NOTIFICATION] geofence trigger error:", err));
-  }
+      isActive,
+      sessionOpen,
+      radius,
+      latitude,
+      longitude,
+      ruangan,
+      pin,
+      qrNonce,
+      qrTimestamp,
+      kelasNama,
+      ...(resolvedPertemuan ? { pertemuanKe: resolvedPertemuan } : {}),
+      // Penutupan manual dicatat agar sweep tidak membukanya kembali otomatis.
+      ...(sessionOpen === false && { closedBy: req.user?.username || req.user?.id || null }),
+    });
 
-  return res.json({
-    success: true,
-    message: updated.isActive
-      ? `Area geofence DIAKTIFKAN dengan radius ${updated.radius}m (${updated.ruangan || "ruang kelas"}). Mahasiswa harus berada di dalam area.`
-      : "Area geofence DINONAKTIFKAN (Bebas Lokasi). Mahasiswa dapat presensi tanpa batasan jarak.",
-    data: updated,
-  });
+    if (reopenSession && kelasId && kelasId !== "global" && prev.pertemuanKe === resolvedPertemuan) {
+      notifyKelasStudents({
+        kelasId,
+        sender: "Sistem",
+        title: `Sesi Presensi ${kelasNama || "Kelas"} Dibuka`,
+        categoryTag: "SESI PRESENSI AKTIF",
+        body: `Sesi presensi${ruangan ? ` di ${ruangan}` : ""} sudah dibuka oleh dosen. Segera lakukan scan QR atau selfie check-in.`,
+        type: "SISTEM",
+        roomLocation: updated.ruangan || null,
+        skipRecentMinutes: 30,
+      }).catch((err) => console.error("[NOTIFICATION] geofence trigger error:", err));
+    }
+
+    const messageParts = [];
+    if (sessionOpen !== undefined) {
+      messageParts.push(
+        updated.sessionOpen
+          ? "Sesi presensi DIBUKA. Mahasiswa dapat check-in sesuai jam jadwal."
+          : "Sesi presensi DITUTUP. Mahasiswa tidak dapat check-in lagi."
+      );
+    }
+    if (isActive !== undefined) {
+      messageParts.push(
+        updated.isActive
+          ? `Area geofence DIAKTIFKAN dengan radius ${updated.radius}m (${updated.ruangan || "ruang kelas"}). Mahasiswa harus berada di dalam area.`
+          : "Area geofence DINONAKTIFKAN (Bebas Lokasi). Mahasiswa dapat presensi tanpa batasan jarak."
+      );
+    }
+
+    return res.json({
+      success: true,
+      message: messageParts.join(" ") || "Sesi presensi diperbarui.",
+      data: updated,
+    });
+  } catch (err) {
+    console.error("[ATTENDANCE] POST /session/geofence error:", err);
+    return res.status(500).json({ success: false, message: "Gagal memperbarui sesi presensi." });
+  }
 });
 
 // ─── POST /api/attendance/qr-check-in ─────────────────────────────────────
@@ -78,15 +227,33 @@ const qrCheckInValidation = [
   body("latitude").optional({ nullable: true }).isFloat(),
   body("longitude").optional({ nullable: true }).isFloat(),
   body("notes").optional().isString(),
+  body("isMocked").optional(),
+  body("accuracy").optional({ nullable: true }),
+  body("altitude").optional({ nullable: true }),
+  body("speed").optional({ nullable: true }),
+  body("deviceTimestamp").optional({ nullable: true }).isString(),
+  body("deviceFlags").optional({ nullable: true }),
 ];
 
-router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
+router.post("/qr-check-in", authenticateCheckIn, qrCheckInValidation, async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     return res.status(400).json({ success: false, errors: errors.array() });
   }
 
-  const { mahasiswaId, qrCode, pin, kelasId, latitude, longitude, notes } = req.body;
+  const {
+    mahasiswaId,
+    qrCode,
+    pin,
+    kelasId,
+    latitude,
+    longitude,
+    notes,
+    isMocked,
+    accuracy,
+    deviceTimestamp,
+    deviceFlags,
+  } = req.body;
 
   if ((!qrCode || !qrCode.trim()) && (!pin || !pin.trim())) {
     return res.status(400).json({
@@ -95,7 +262,49 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
     });
   }
 
+  // Mahasiswa yang login hanya boleh presensi atas namanya sendiri.
+  if (req.user?.role === "MAHASISWA" && req.user.id !== mahasiswaId) {
+    return res.status(403).json({
+      success: false,
+      message: "Presensi hanya dapat dilakukan untuk akun Anda sendiri.",
+    });
+  }
+
   try {
+    let resolvedKelasId = kelasId ? String(kelasId) : null;
+    let parsedQr = null;
+
+    if (qrCode && qrCode.trim().startsWith("{")) {
+      try {
+        parsedQr = JSON.parse(qrCode.trim());
+      } catch {
+        return res.status(400).json({ success: false, message: "Format kode QR tidak valid." });
+      }
+      if (parsedQr.app !== "SATPAMO") {
+        return res.status(400).json({ success: false, message: "QR code bukan milik sistem presensi SATPAMO." });
+      }
+
+      if (parsedQr.kelasId) {
+        resolvedKelasId = String(parsedQr.kelasId);
+      } else if (!resolvedKelasId && parsedQr.kelas && parsedQr.kelas !== "Tidak Ada Sesi Terjadwal") {
+        const kelasText = String(parsedQr.kelas).toLowerCase();
+        const allKelas = await prisma.kelas.findMany({
+          select: { id: true, kode: true, nama: true },
+        });
+        const matched = allKelas.find(
+          (k) => kelasText.includes(k.kode.toLowerCase()) || kelasText.includes(k.nama.toLowerCase())
+        );
+        if (matched) resolvedKelasId = matched.id;
+      }
+    }
+
+    if (!resolvedKelasId || resolvedKelasId === "global") {
+      return res.status(403).json({
+        success: false,
+        message: "QR/PIN tidak terkait dengan mata kuliah aktif.",
+      });
+    }
+
     const mahasiswa = await prisma.mahasiswa.findUnique({
       where: { id: mahasiswaId },
     });
@@ -107,35 +316,44 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
       });
     }
 
-    let resolvedKelasId = kelasId || null;
-    let parsedQr = null;
+    const eligibility = await getAttendanceEligibility(mahasiswaId, resolvedKelasId);
+    if (eligibility) {
+      return res.status(eligibility.status).json({ success: false, message: eligibility.message });
+    }
+
+    const previousRecord = await prisma.attendance.findFirst({
+      where: { mahasiswaId, latitude: { not: null }, longitude: { not: null } },
+      orderBy: { checkIn: "desc" },
+      select: { latitude: true, longitude: true, checkIn: true },
+    });
+
+    const metadata = evaluateLocationMetadata(
+      { isMocked, accuracy, deviceTimestamp, latitude, longitude, deviceFlags },
+      {
+        previous: previousRecord,
+        now: new Date(),
+        // Saat geofence aktif, akurasi wajib ada agar jarak tidak dihitung
+        // dari titik yang tidak akurat.
+        requireAccuracy: Boolean(getActiveGeofence(kelasId).isActive),
+      }
+    );
+    if (!metadata.ok) {
+      return res.status(403).json({
+        success: false,
+        message: metadata.reason,
+        details: { locationMetadata: metadata.flags },
+      });
+    }
+
     let verifyMethod = "QR";
     let ruangLabel = null;
 
     if (qrCode && qrCode.trim()) {
       const raw = qrCode.trim();
 
-      // Coba parse format JSON dari AttendanceDashboard web dosen
       if (raw.startsWith("{")) {
-        try {
-          parsedQr = JSON.parse(raw);
-        } catch {
-          return res.status(400).json({
-            success: false,
-            message: "Format kode QR tidak valid.",
-          });
-        }
-
-        if (parsedQr.app !== "SATPAMO") {
-          return res.status(400).json({
-            success: false,
-            message: "QR code bukan milik sistem presensi SATPAMO.",
-          });
-        }
-
         if (parsedQr.timestamp) {
-          const qrKelasRef = parsedQr.kelasId ? String(parsedQr.kelasId) : kelasId || null;
-          const qrIntervalSeconds = await getQrIntervalSeconds(qrKelasRef);
+          const qrIntervalSeconds = await getQrIntervalSeconds(resolvedKelasId);
           const ttlMs = Math.max(60, qrIntervalSeconds * 4) * 1000;
           const ageMs = Date.now() - Number(parsedQr.timestamp);
           if (isNaN(ageMs) || ageMs > ttlMs) {
@@ -144,21 +362,6 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
               message: "Kode QR sudah kedaluwarsa. Minta dosen memperbarui QR di layar.",
             });
           }
-        }
-
-        if (parsedQr.kelasId) {
-          resolvedKelasId = String(parsedQr.kelasId);
-        } else if (!resolvedKelasId && parsedQr.kelas && parsedQr.kelas !== "Tidak Ada Sesi Terjadwal") {
-          const kelasText = String(parsedQr.kelas).toLowerCase();
-          const allKelas = await prisma.kelas.findMany({
-            select: { id: true, kode: true, nama: true },
-          });
-          const matched = allKelas.find(
-            (k) =>
-              kelasText.includes(k.kode.toLowerCase()) ||
-              kelasText.includes(k.nama.toLowerCase())
-          );
-          if (matched) resolvedKelasId = matched.id;
         }
 
         if (parsedQr.ruang) ruangLabel = String(parsedQr.ruang);
@@ -207,21 +410,26 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
       }
     }
 
-    // Validasi kelasId jika terisi agar sesuai foreign key DB
-    if (resolvedKelasId && resolvedKelasId !== "global") {
-      const kelasExists = await prisma.kelas.findUnique({
-        where: { id: resolvedKelasId },
-        select: { id: true },
+    // Gerbang waktu: presensi hanya diterima di dalam jam jadwal kelas (WIB).
+    const blockReason = await getCheckInBlockReason(resolvedKelasId);
+    if (blockReason) {
+      return res.status(403).json({
+        success: false,
+        message: blockReason,
       });
-      if (!kelasExists) {
-        resolvedKelasId = null;
-      }
-    } else if (resolvedKelasId === "global") {
-      resolvedKelasId = null;
     }
 
     // Validasi Geofence
     const activeSession = getActiveGeofence(resolvedKelasId);
+
+    // Sesi ditutup dosen atau sudah berakhir otomatis -> tolak sebelum cek radius.
+    if (activeSession.sessionOpen === false) {
+      return res.status(403).json({
+        success: false,
+        message: "Sesi presensi sudah ditutup. Mahasiswa tidak dapat check-in lagi.",
+      });
+    }
+
     const hasCoords =
       latitude !== undefined &&
       latitude !== null &&
@@ -308,11 +516,17 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
       environment: ruangLabel || geoResult.ruangan || "Ruang Kelas",
     };
 
+    const resolvedPertemuan = resolvedKelasId
+      ? await resolvePertemuanKe(resolvedKelasId, todayDate)
+      : null;
+
     const existing = await prisma.attendance.findFirst({
       where: {
         mahasiswaId,
         date: todayDate,
-        ...(resolvedKelasId ? { kelasId: resolvedKelasId } : { kelasId: null }),
+        ...(resolvedKelasId
+          ? { kelasId: resolvedKelasId, ...(resolvedPertemuan ? { pertemuanKe: resolvedPertemuan } : {}) }
+          : { kelasId: null }),
       },
     });
 
@@ -322,6 +536,7 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
     const attendancePayload = {
       mahasiswaId,
       kelasId: resolvedKelasId,
+      pertemuanKe: resolvedPertemuan,
       date: todayDate,
       checkIn: now,
       status,
@@ -371,7 +586,7 @@ router.post("/qr-check-in", qrCheckInValidation, async (req, res) => {
         : "Presensi QR berhasil diverifikasi dan dicatat!",
       data: formatRecord(record),
       verification: {
-        location: geoResult,
+        location: { ...geoResult, isMocked: false, accuracy: metadata.flags.accuracy },
         ai: aiVerification,
       },
     });
@@ -391,15 +606,41 @@ const checkInValidation = [
   body("notes").optional().isString(),
   body("kelasId").optional().isString(),
   body("pertemuanKe").optional().isInt(),
+  body("isMocked").optional(),
+  body("accuracy").optional({ nullable: true }),
+  body("altitude").optional({ nullable: true }),
+  body("speed").optional({ nullable: true }),
+  body("deviceTimestamp").optional({ nullable: true }).isString(),
+  body("deviceFlags").optional({ nullable: true }),
 ];
 
-router.post("/check-in", checkInValidation, async (req, res) => {
+router.post("/check-in", authenticateCheckIn, checkInValidation, async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     return res.status(400).json({ success: false, errors: errors.array() });
   }
 
-  const { mahasiswaId, photo, latitude, longitude, notes, kelasId, pertemuanKe } = req.body;
+  const {
+    mahasiswaId,
+    photo,
+    latitude,
+    longitude,
+    notes,
+    kelasId,
+    pertemuanKe,
+    isMocked,
+    accuracy,
+    deviceTimestamp,
+    deviceFlags,
+  } = req.body;
+
+  // Mahasiswa yang login hanya boleh presensi atas namanya sendiri.
+  if (req.user?.role === "MAHASISWA" && req.user.id !== mahasiswaId) {
+    return res.status(403).json({
+      success: false,
+      message: "Presensi hanya dapat dilakukan untuk akun Anda sendiri.",
+    });
+  }
 
   try {
     // 1. Cek apakah mahasiswa terdaftar
@@ -414,19 +655,55 @@ router.post("/check-in", checkInValidation, async (req, res) => {
       });
     }
 
-    // 2. Tentukan tanggal hari ini (berdasarkan WIB)
+    const eligibility = await getAttendanceEligibility(mahasiswaId, kelasId);
+    if (eligibility) {
+      return res.status(eligibility.status).json({ success: false, message: eligibility.message });
+    }
+
+    // 2. Tolak metadata lokasi yang menandakan fake GPS sebelum verifikasi mahal.
+    const previousRecord = await prisma.attendance.findFirst({
+      where: { mahasiswaId, latitude: { not: null }, longitude: { not: null } },
+      orderBy: { checkIn: "desc" },
+      select: { latitude: true, longitude: true, checkIn: true },
+    });
+
+    const metadata = evaluateLocationMetadata(
+      { isMocked, accuracy, deviceTimestamp, latitude, longitude, deviceFlags },
+      {
+        previous: previousRecord,
+        now: new Date(),
+        // Saat geofence aktif, akurasi wajib ada agar jarak tidak dihitung
+        // dari titik yang tidak akurat.
+        requireAccuracy: Boolean(getActiveGeofence(kelasId).isActive),
+      }
+    );
+    if (!metadata.ok) {
+      return res.status(403).json({
+        success: false,
+        message: metadata.reason,
+        details: { locationMetadata: metadata.flags },
+      });
+    }
+
+    // 3. Tentukan tanggal hari ini (berdasarkan WIB)
     const now = new Date();
     const dateStr = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(now);
     const todayDate = new Date(`${dateStr}T00:00:00.000Z`);
 
-    // 3. Validasi Lokasi Dinamis (Geofencing Aktif dari Web Dosen)
+    // 3. Gerbang waktu: presensi selfie hanya diterima di dalam jam jadwal kelas (WIB).
+    const blockReason = await getCheckInBlockReason(kelasId, now);
+    if (blockReason) {
+      return res.status(403).json({ success: false, message: blockReason });
+    }
+
+    // 4. Validasi Lokasi Dinamis (Geofencing Aktif dari Web Dosen)
     const geoResult = validateLocation(parseFloat(latitude), parseFloat(longitude), kelasId);
 
-    // Jika dosen belum mengaktifkan area geofence di web
+    // Jika sesi sudah ditutup dosen / otomatis berakhir
     if (!geoResult.isSessionActive) {
       return res.status(403).json({
         success: false,
-        message: "Presensi ditolak: Sesi presensi atau area geofence belum diaktifkan oleh dosen di web.",
+        message: geoResult.reason || "Presensi ditolak: Sesi presensi belum dibuka oleh dosen di web.",
         details: geoResult,
       });
     }
@@ -493,22 +770,29 @@ router.post("/check-in", checkInValidation, async (req, res) => {
     }
 
     // 6. Simpan atau perbarui record kehadiran
+    const resolvedPertemuan = kelasId
+      ? await resolvePertemuanKe(kelasId, todayDate, pertemuanKe)
+      : (pertemuanKe ? parseInt(pertemuanKe) : null);
+
     const existing = await prisma.attendance.findFirst({
       where: {
         mahasiswaId,
         date: todayDate,
-        ...(kelasId ? { kelasId } : { kelasId: null }),
+        ...(kelasId
+          ? { kelasId, ...(resolvedPertemuan ? { pertemuanKe: resolvedPertemuan } : {}) }
+          : { kelasId: null }),
       },
     });
 
     const attendancePayload = {
       mahasiswaId,
       kelasId: kelasId || null,
-      pertemuanKe: pertemuanKe ? parseInt(pertemuanKe) : null,
+      pertemuanKe: resolvedPertemuan,
       date: todayDate,
       checkIn: now,
       status,
       photo,
+      hasPhoto: Boolean(photo),
       latitude: parseFloat(latitude),
       longitude: parseFloat(longitude),
       distance: geoResult.distance,
@@ -558,7 +842,7 @@ router.post("/check-in", checkInValidation, async (req, res) => {
         : "Presensi dicatat dengan catatan verifikasi.",
       data: formatRecord(record),
       verification: {
-        location: geoResult,
+        location: { ...geoResult, isMocked: false, accuracy: metadata.flags.accuracy },
         ai: aiResult,
       },
     });
@@ -588,7 +872,8 @@ function formatRecord(record) {
     status: record.status,
     pertemuanKe: record.pertemuanKe || null,
     notes: record.notes,
-    photo: record.photo,
+    photo: record.photo ?? null,
+    hasPhoto: record.hasPhoto ?? Boolean(record.photo),
     latitude: record.latitude,
     longitude: record.longitude,
     distance: record.distance,
@@ -642,8 +927,11 @@ router.get("/stats", async (req, res) => {
 
 // ─── GET /api/attendance ───────────────────────────────────────────────────────
 // Query: ?date=2026-09-07&startDate=...&endDate=...&status=PRESENT&search=budi&kelasId=...
+//        ?mahasiswaId=<id>&all=true — riwayat absensi satu mahasiswa.
 router.get("/", async (req, res) => {
-  const { date, startDate, endDate, status, search, kelasId, all, page = 1, limit = 50 } = req.query;
+  const {
+    date, startDate, endDate, status, search, kelasId, mahasiswaId, all, page = 1, limit = 50,
+  } = req.query;
 
   const skip = (parseInt(page) - 1) * parseInt(limit);
 
@@ -677,6 +965,7 @@ router.get("/", async (req, res) => {
       ...dateFilter,
       ...(status ? { status } : {}),
       ...(kelasId && kelasId !== "undefined" ? { kelasId } : {}),
+      ...(mahasiswaId && mahasiswaId !== "undefined" ? { mahasiswaId: String(mahasiswaId) } : {}),
       ...(cleanSearch
         ? {
             mahasiswa: {
@@ -692,7 +981,22 @@ router.get("/", async (req, res) => {
     const [records, total] = await Promise.all([
       prisma.attendance.findMany({
         where,
-        include: {
+        select: {
+          id: true,
+          mahasiswaId: true,
+          kelasId: true,
+          date: true,
+          checkIn: true,
+          checkOut: true,
+          status: true,
+          pertemuanKe: true,
+          notes: true,
+          hasPhoto: true,
+          latitude: true,
+          longitude: true,
+          distance: true,
+          isLocationValid: true,
+          aiVerification: true,
           mahasiswa: { select: { nim: true, name: true, jurusan: true, semester: true } },
           kelas: { select: { id: true, kode: true, nama: true } },
         },
@@ -939,6 +1243,21 @@ router.get("/kelas/:kelasId", async (req, res) => {
 
     const attendances = await prisma.attendance.findMany({
       where: attendanceFilter,
+      select: {
+        id: true,
+        mahasiswaId: true,
+        status: true,
+        checkIn: true,
+        checkOut: true,
+        notes: true,
+        latitude: true,
+        longitude: true,
+        distance: true,
+        isLocationValid: true,
+        aiVerification: true,
+        pertemuanKe: true,
+        hasPhoto: true,
+      },
     });
 
     const attendanceMap = new Map();
@@ -960,7 +1279,8 @@ router.get("/kelas/:kelasId", async (req, res) => {
         checkIn: att ? att.checkIn : null,
         checkOut: att ? att.checkOut : null,
         notes: att ? att.notes : null,
-        photo: att ? att.photo : null,
+        photo: null,
+        hasPhoto: Boolean(att?.hasPhoto),
         latitude: att ? att.latitude : null,
         longitude: att ? att.longitude : null,
         distance: att ? att.distance : null,

@@ -8,10 +8,13 @@ const mahasiswaRoutes  = require("./routes/mahasiswa.routes");
 const attendanceRoutes = require("./routes/attendance.routes");
 const aiRoutes         = require("./routes/ai.routes");
 const kelasRoutes        = require("./routes/kelas.routes");
+const matakuliahRoutes   = require("./routes/matakuliah.routes");
 const faceRoutes         = require("./routes/face.routes");
 const notificationRoutes = require("./routes/notification.routes");
 const pengaturanRoutes   = require("./routes/pengaturan.routes");
 const { startPhotoRetentionJob } = require("./lib/photoRetention");
+const { startSessionSweepJob } = require("./lib/sessionSweep");
+const { loadSessions } = require("./lib/sessionStore");
 
 const app  = express();
 const PORT = process.env.PORT || 3001;
@@ -46,6 +49,7 @@ app.use("/api/mahasiswa",  mahasiswaRoutes);
 app.use("/api/attendance", attendanceRoutes);
 app.use("/api/ai",         aiRoutes);
 app.use("/api/kelas",         kelasRoutes);
+app.use("/api/matakuliah",    matakuliahRoutes);
 app.use("/api/face",          faceRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/pengaturan",    pengaturanRoutes);
@@ -76,11 +80,17 @@ app.use((err, _req, res, _next) => {
 });
 
 // ─── Start Server ─────────────────────────────────────────────────────────────
-app.listen(PORT, "0.0.0.0", () => {
+app.listen(PORT, "0.0.0.0", async () => {
   console.log(`\n🚀 SAMA Backend berjalan di http://localhost:${PORT} (0.0.0.0)`);
   console.log(`📋 Health check: http://localhost:${PORT}/api/health`);
   console.log(`🔑 Gemini AI: ${process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "your_gemini_api_key_here" ? "✅ Configured" : "⚠️  Belum dikonfigurasi (isi GEMINI_API_KEY di .env)"}\n`);
   startPhotoRetentionJob();
+
+  // Status sesi dipulihkan dulu agar sweep tidak membuka sesi yang sengaja
+  // ditutup dosen sebelum server restart.
+  const loaded = await loadSessions();
+  if (loaded > 0) console.log(`🔒 ${loaded} sesi presensi dipulihkan dari database.`);
+  startSessionSweepJob();
 });
 
 module.exports = app;

@@ -141,17 +141,43 @@ async function main() {
   console.log(`✅ ${attendanceCount} record kehadiran umum berhasil dibuat (7 hari terakhir)\n`);
 
   // ─── 4. Buat data Kelas dan Jadwal untuk Dosen ──────────────────────────────
+  const matkulWeb = await prisma.mataKuliah.upsert({
+    where: { kode: "TIF-301" },
+    update: { nama: "Pemrograman Web Lanjut" },
+    create: {
+      kode: "TIF-301",
+      nama: "Pemrograman Web Lanjut",
+      sks: 3,
+      jurusan: "Teknik Informatika",
+      semester: 5,
+    },
+  });
+
+  const matkulStrukdat = await prisma.mataKuliah.upsert({
+    where: { kode: "TIF-201" },
+    update: { nama: "Struktur Data & Algoritma" },
+    create: {
+      kode: "TIF-201",
+      nama: "Struktur Data & Algoritma",
+      sks: 3,
+      jurusan: "Teknik Informatika",
+      semester: 3,
+    },
+  });
+
   const kelasWeb = await prisma.kelas.upsert({
     where: { kode: "TIF-301" },
     update: {
       nama: "Pemrograman Web Lanjut",
       dosenId: dosen1.id,
+      mataKuliahId: matkulWeb.id,
     },
     create: {
       kode: "TIF-301",
       nama: "Pemrograman Web Lanjut",
       deskripsi: "Mata kuliah pengembangan web modern menggunakan Node.js, Express, dan React.",
       dosenId: dosen1.id,
+      mataKuliahId: matkulWeb.id,
     },
   });
 
@@ -160,12 +186,14 @@ async function main() {
     update: {
       nama: "Struktur Data & Algoritma",
       dosenId: dosen1.id,
+      mataKuliahId: matkulStrukdat.id,
     },
     create: {
       kode: "TIF-201",
       nama: "Struktur Data & Algoritma",
       deskripsi: "Mata kuliah konsep struktur data, binary tree, graph, dan optimasi algoritma.",
       dosenId: dosen1.id,
+      mataKuliahId: matkulStrukdat.id,
     },
   });
 

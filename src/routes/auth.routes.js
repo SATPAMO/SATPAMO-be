@@ -1,4 +1,5 @@
 const express = require("express");
+const os = require("os");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { body, validationResult } = require("express-validator");
@@ -6,6 +7,7 @@ const prisma = require("../lib/prisma");
 const { authenticate } = require("../middleware/auth");
 const { sendActivationEmail, sendVerificationEmail } = require("../services/email.service");
 const rateLimit = require("../lib/rateLimit");
+const { verifyRegistrationCode } = require("../lib/dosenRegistration");
 const {
   normalizeEmail,
   isActivated,
@@ -34,6 +36,10 @@ const registerValidation = [
   body("password")
     .isLength({ min: 6 })
     .withMessage("Password minimal 6 karakter"),
+  body("registrationCode")
+    .trim()
+    .notEmpty()
+    .withMessage("Kode akses dosen wajib diisi"),
 ];
 
 const loginValidation = [
@@ -51,6 +57,9 @@ const ACTIVATION_MAX_ATTEMPTS = 10;
 const ACTIVATION_WINDOW_MS = 15 * 60 * 1000;
 const VERIFY_MAX_ATTEMPTS = 20;
 const VERIFY_WINDOW_MS = 15 * 60 * 1000;
+// Registrasi dosen dibatasi per IP agar kode akses tidak bisa ditebak beruntun.
+const REGISTER_MAX_ATTEMPTS = 5;
+const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 
 function tooManyAttempts(res, retryAfterMs) {
   const minutes = Math.max(1, Math.ceil(retryAfterMs / 60000));
@@ -79,6 +88,75 @@ function signMahasiswaToken(mahasiswa) {
   );
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const VIRTUAL_IFACE = /vmware|vmnet|virtualbox|vbox|vethernet|hyper-v|docker|wsl|loopback|radmin|vpn|tailscale|zerotier|tap|tun/i;
+
+// IP LAN laptop, dipakai saat request datang lewat 127.0.0.1 (adb reverse).
+// Dengan begitu tautan di email tetap bisa dibuka dari HP tanpa kabel USB.
+function detectLanAddress() {
+  const candidates = [];
+  for (const [name, addresses] of Object.entries(os.networkInterfaces())) {
+    if (VIRTUAL_IFACE.test(name)) continue;
+    for (const address of addresses || []) {
+      if (address.family !== "IPv4" || address.internal) continue;
+      if (address.address.startsWith("169.254.")) continue;
+      candidates.push({ address: address.address, score: /wi-?fi|wlan/i.test(name) ? 2 : 1 });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.length ? candidates[0].address : null;
+}
+
+// Origin yang dipakai untuk tautan di email. Diambil dari request aktif agar
+// tautan memakai alamat yang sama dengan yang dipakai aplikasi (mis. IP LAN),
+// bukan localhost yang tidak bisa dibuka dari HP lain.
+function requestOrigin(req) {
+  const configured = String(process.env.PUBLIC_API_URL || "").trim().replace(/\/$/, "");
+  if (configured) return configured;
+
+  const hostHeader = String(req.get("host") || "").trim();
+  if (!hostHeader) return null;
+
+  const hostname = hostHeader.replace(/:\d+$/, "").toLowerCase();
+  if (!LOOPBACK_HOSTS.has(hostname)) return `${req.protocol}://${hostHeader}`;
+
+  const lan = detectLanAddress();
+  if (!lan) return `${req.protocol}://${hostHeader}`;
+
+  const port = req.socket.localPort || process.env.PORT || 3001;
+  return `${req.protocol}://${lan}:${port}`;
+}
+
+async function sendStudentVerificationEmail(mahasiswa, origin) {
+  if (!mahasiswa.email) return { status: "skipped" };
+
+  try {
+    const verifyToken = createVerifyEmailToken(mahasiswa);
+    const result = await sendVerificationEmail({
+      to: mahasiswa.email,
+      name: mahasiswa.name,
+      nim: mahasiswa.nim,
+      verifyUrl: buildVerifyEmailUrl(verifyToken, origin),
+    });
+
+    return result.devMode
+      ? { status: "dev-mode", devVerificationUrl: result.verifyUrl }
+      : { status: "sent" };
+  } catch (err) {
+    console.warn("[AUTH] Gagal mengirim email verifikasi:", err.message);
+    return { status: "failed" };
+  }
+}
+
+function verificationMessage(status) {
+  if (status === "sent") return "Aktivasi berhasil. Klik tautan verifikasi yang dikirim ke email Anda sebelum login.";
+  if (status === "dev-mode") {
+    return "Aktivasi belum dapat diselesaikan karena SMTP belum dikonfigurasi.";
+  }
+  if (status === "skipped") return "Aktivasi gagal karena alamat email tidak tersedia.";
+  return "Aktivasi gagal mengirim email verifikasi. Silakan coba lagi.";
+}
+
 // ─── POST /api/auth/register ─────────────────────────────────────────────────
 router.post("/register", registerValidation, async (req, res) => {
   const errors = validationResult(req);
@@ -86,9 +164,35 @@ router.post("/register", registerValidation, async (req, res) => {
     return res.status(400).json({ success: false, errors: errors.array() });
   }
 
-  const { username, email, password, role } = req.body;
+  const { username, email, password, registrationCode } = req.body;
 
   try {
+    // Kode akses dicek lebih dulu: tanpa kode valid, endpoint ini tidak
+    // membocorkan apakah sebuah email/username sudah terdaftar.
+    const code = verifyRegistrationCode(registrationCode);
+    if (!code.ok) {
+      if (code.reason === "closed") {
+        return res.status(403).json({
+          success: false,
+          code: "REGISTRATION_CLOSED",
+          message: "Pendaftaran dosen sedang ditutup. Hubungi admin untuk dibuatkan akun.",
+        });
+      }
+
+      const limiter = rateLimit.hit(
+        `register:${req.ip}`,
+        REGISTER_MAX_ATTEMPTS,
+        REGISTER_WINDOW_MS
+      );
+      if (!limiter.allowed) return tooManyAttempts(res, limiter.retryAfterMs);
+
+      return res.status(403).json({
+        success: false,
+        code: "INVALID_REGISTRATION_CODE",
+        message: "Kode akses dosen tidak valid. Minta kode terbaru ke admin atau dosen lain.",
+      });
+    }
+
     // Cek duplikat
     const existing = await prisma.dosen.findFirst({
       where: { OR: [{ email }, { username }] },
@@ -104,12 +208,13 @@ router.post("/register", registerValidation, async (req, res) => {
 
     const hashedPassword = await bcrypt.hash(password, 12);
 
+    // Role selalu DOSEN: akun admin hanya dibuat lewat seed/admin.
     const dosen = await prisma.dosen.create({
       data: {
         username,
         email,
         password: hashedPassword,
-        role: role === "ADMIN" ? "ADMIN" : "DOSEN",
+        role: "DOSEN",
       },
       select: { id: true, username: true, email: true, role: true, createdAt: true },
     });
@@ -386,14 +491,30 @@ router.post(
         },
       });
 
-      const loginToken = signMahasiswaToken(updatedMahasiswa);
+      const emailVerification = await sendStudentVerificationEmail(
+        updatedMahasiswa,
+        requestOrigin(req)
+      );
+      if (emailVerification.status === "failed" || emailVerification.status === "skipped") {
+        await prisma.mahasiswa.updateMany({
+          where: { id: mahasiswa.id, password: hashedPassword },
+          data: { password: "", emailVerifiedAt: null },
+        });
+        return res.status(502).json({
+          success: false,
+          message: verificationMessage(emailVerification.status),
+        });
+      }
 
       return res.status(200).json({
         success: true,
-        message: "Aktivasi berhasil! Akun Anda kini aktif.",
+        message: verificationMessage(emailVerification.status),
         data: {
           mahasiswa: updatedMahasiswa,
-          token: loginToken,
+          emailVerification: emailVerification.status,
+          ...(emailVerification.devVerificationUrl
+            ? { devVerificationUrl: emailVerification.devVerificationUrl }
+            : {}),
         },
       });
     } catch (err) {
@@ -594,38 +715,202 @@ router.post("/register-mahasiswa", async (req, res) => {
       },
     });
 
-    // 7. Kirim email verifikasi kepemilikan inbox (non-blocking)
-    let emailVerification = "sent";
-    try {
-      const verifyToken = createVerifyEmailToken(updatedMahasiswa);
-      await sendVerificationEmail({
-        to: normalized.email,
-        name: updatedMahasiswa.name,
-        nim: updatedMahasiswa.nim,
-        verifyUrl: buildVerifyEmailUrl(verifyToken),
+    const emailVerification = await sendStudentVerificationEmail(
+      updatedMahasiswa,
+      requestOrigin(req)
+    );
+    if (emailVerification.status === "failed" || emailVerification.status === "skipped") {
+      await prisma.mahasiswa.updateMany({
+        where: { nim: cleanNim, password: hashedPassword },
+        data: { password: "", email: mahasiswa.email, emailVerifiedAt: null },
       });
-    } catch (mailErr) {
-      emailVerification = "failed";
-      console.warn("[AUTH] Gagal mengirim email verifikasi:", mailErr.message);
+      return res.status(502).json({
+        success: false,
+        message: verificationMessage(emailVerification.status),
+      });
     }
-
-    const token = signMahasiswaToken(updatedMahasiswa);
 
     return res.status(200).json({
       success: true,
-      message:
-        emailVerification === "sent"
-          ? "Akun berhasil diaktivasi. Cek email Anda untuk verifikasi."
-          : "Akun berhasil diaktivasi, namun email verifikasi gagal dikirim.",
+      message: verificationMessage(emailVerification.status),
       data: {
         mahasiswa: updatedMahasiswa,
-        token,
-        emailVerification,
+        emailVerification: emailVerification.status,
+        ...(emailVerification.devVerificationUrl
+          ? { devVerificationUrl: emailVerification.devVerificationUrl }
+          : {}),
       },
     });
   } catch (err) {
     console.error("[AUTH] Register-mahasiswa error:", err);
     return res.status(500).json({ success: false, message: "Terjadi kesalahan server." });
+  }
+});
+
+// ─── GET /api/auth/verify-email ──────────────────────────────────────────────
+// Halaman verifikasi untuk tautan di email: bisa dibuka langsung dari browser HP
+// tanpa bergantung pada dev server frontend.
+function renderVerifyPage({ ok, title, message, maskedEmail }) {
+  const color = ok ? "#059669" : "#e11d48";
+  const icon = ok ? "✓" : "!";
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;
+    background:linear-gradient(160deg,#e0f2fe,#bae6fd 40%,#0b2545);padding:24px;color:#1e293b}
+  .card{width:100%;max-width:420px;background:#fff;border-radius:24px;padding:32px 28px;
+    box-shadow:0 18px 40px rgba(11,37,69,.18);text-align:center}
+  .badge{width:64px;height:64px;border-radius:50%;margin:0 auto 18px;display:flex;
+    align-items:center;justify-content:center;font-size:32px;font-weight:700;color:#fff;background:${color}}
+  h1{margin:0 0 10px;font-size:20px}
+  p{margin:0;font-size:14px;line-height:1.6;color:#475569}
+  .email{margin-top:14px;font-weight:600;color:#0f172a;word-break:break-all}
+  .hint{margin-top:22px;padding-top:18px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${icon}</div>
+    <h1>${title}</h1>
+    <p>${message}</p>
+    ${maskedEmail ? `<p class="email">${maskedEmail}</p>` : ""}
+    <div class="hint">Anda boleh menutup halaman ini dan kembali ke aplikasi SAMA untuk login.</div>
+  </div>
+</body>
+</html>`;
+}
+
+async function verifyEmailByToken(token) {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, process.env.JWT_SECRET);
+  } catch (err) {
+    if (err.name === "TokenExpiredError") {
+      return {
+        status: 400,
+        body: {
+          success: false,
+          message: "Tautan verifikasi telah kedaluwarsa. Silakan minta verifikasi ulang.",
+        },
+      };
+    }
+    return { status: 400, body: { success: false, message: "Tautan verifikasi tidak valid." } };
+  }
+
+  if (decoded.type !== TOKEN_TYPE_VERIFY_EMAIL || !decoded.mahasiswaId) {
+    return {
+      status: 400,
+      body: { success: false, message: "Token tidak valid untuk verifikasi email." },
+    };
+  }
+
+  const mahasiswa = await prisma.mahasiswa.findUnique({
+    where: { id: decoded.mahasiswaId },
+    select: { id: true, nim: true, name: true, email: true, emailVerifiedAt: true },
+  });
+
+  if (!mahasiswa) {
+    return { status: 404, body: { success: false, message: "Data mahasiswa tidak ditemukan." } };
+  }
+
+  // Token lama tetap sah 24 jam meski email sudah diganti; tolak agar tidak salah tanda.
+  if (mahasiswa.email !== decoded.email) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        message: "Email pada tautan sudah tidak berlaku. Silakan login dan minta verifikasi ulang.",
+      },
+    };
+  }
+
+  if (mahasiswa.emailVerifiedAt) {
+    return {
+      status: 200,
+      body: {
+        success: true,
+        message: "Email sudah terverifikasi sebelumnya.",
+        data: { email: maskEmail(mahasiswa.email) },
+      },
+    };
+  }
+
+  await prisma.mahasiswa.update({
+    where: { id: mahasiswa.id },
+    data: { emailVerifiedAt: new Date() },
+  });
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      message: "Email berhasil diverifikasi. Silakan login.",
+      data: { email: maskEmail(mahasiswa.email), verified: true },
+    },
+  };
+}
+
+router.get("/verify-email", async (req, res) => {
+  const token = typeof req.query.token === "string" ? req.query.token.trim() : "";
+
+  if (!token) {
+    return res
+      .status(400)
+      .type("html")
+      .send(
+        renderVerifyPage({
+          ok: false,
+          title: "Tautan Tidak Lengkap",
+          message: "Token verifikasi tidak ditemukan pada tautan ini. Buka kembali tautan dari email Anda.",
+        })
+      );
+  }
+
+  const limiter = rateLimit.hit(`verify-email:${req.ip}`, VERIFY_MAX_ATTEMPTS, VERIFY_WINDOW_MS);
+  if (!limiter.allowed) {
+    return res
+      .status(429)
+      .type("html")
+      .send(
+        renderVerifyPage({
+          ok: false,
+          title: "Terlalu Banyak Percobaan",
+          message: "Tunggu beberapa menit lalu buka kembali tautan dari email Anda.",
+        })
+      );
+  }
+
+  try {
+    const result = await verifyEmailByToken(token);
+    return res
+      .status(result.status)
+      .type("html")
+      .send(
+        renderVerifyPage({
+          ok: result.body.success,
+          title: result.body.success ? "Email Terverifikasi" : "Verifikasi Gagal",
+          message: result.body.message,
+          maskedEmail: result.body.data?.email,
+        })
+      );
+  } catch (err) {
+    console.error("[AUTH] Verify-email page error:", err);
+    return res
+      .status(500)
+      .type("html")
+      .send(
+        renderVerifyPage({
+          ok: false,
+          title: "Terjadi Kesalahan",
+          message: "Verifikasi tidak dapat diproses saat ini. Silakan coba lagi nanti.",
+        })
+      );
   }
 });
 
@@ -644,62 +929,81 @@ router.post(
     if (!limiter.allowed) return tooManyAttempts(res, limiter.retryAfterMs);
 
     try {
-      const decoded = jwt.verify(req.body.token, process.env.JWT_SECRET);
-
-      if (decoded.type !== TOKEN_TYPE_VERIFY_EMAIL || !decoded.mahasiswaId) {
-        return res.status(400).json({
-          success: false,
-          message: "Token tidak valid untuk verifikasi email.",
-        });
-      }
-
-      const mahasiswa = await prisma.mahasiswa.findUnique({
-        where: { id: decoded.mahasiswaId },
-        select: { id: true, nim: true, name: true, email: true, emailVerifiedAt: true },
-      });
-
-      if (!mahasiswa) {
-        return res.status(404).json({ success: false, message: "Data mahasiswa tidak ditemukan." });
-      }
-
-      // Token lama tetap sah 24 jam meski email sudah diganti; tolak agar tidak salah tanda.
-      if (mahasiswa.email !== decoded.email) {
-        return res.status(400).json({
-          success: false,
-          message: "Email pada tautan sudah tidak berlaku. Silakan login dan minta verifikasi ulang.",
-        });
-      }
-
-      if (mahasiswa.emailVerifiedAt) {
-        return res.json({
-          success: true,
-          message: "Email sudah terverifikasi sebelumnya.",
-          data: { email: maskEmail(mahasiswa.email) },
-        });
-      }
-
-      await prisma.mahasiswa.update({
-        where: { id: mahasiswa.id },
-        data: { emailVerifiedAt: new Date() },
-      });
-
-      return res.json({
-        success: true,
-        message: "Email berhasil diverifikasi.",
-        data: { email: maskEmail(mahasiswa.email) },
-      });
+      const result = await verifyEmailByToken(req.body.token.trim());
+      return res.status(result.status).json(result.body);
     } catch (err) {
-      if (err.name === "TokenExpiredError") {
-        return res.status(400).json({
-          success: false,
-          message: "Tautan verifikasi telah kedaluwarsa. Silakan minta verifikasi ulang.",
-        });
-      }
       console.error("[AUTH] Verify-email error:", err);
       return res.status(400).json({
         success: false,
         message: "Tautan verifikasi tidak valid.",
       });
+    }
+  }
+);
+
+// ─── POST /api/auth/resend-verification ─────────────────────────────────────
+// Kirim ulang tautan verifikasi email untuk akun yang sudah aktivasi tetapi
+// belum memverifikasi emailnya (mis. tautan 24 jam kedaluwarsa).
+router.post(
+  "/resend-verification",
+  [
+    body("nim").trim().notEmpty().withMessage("NIM wajib diisi"),
+    body("password").notEmpty().withMessage("Password wajib diisi"),
+  ],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ success: false, errors: errors.array() });
+    }
+
+    const cleanNim = String(req.body.nim).trim();
+    const limiter = rateLimit.hit(
+      `resend-verify:${cleanNim}:${req.ip}`,
+      ACTIVATION_MAX_ATTEMPTS,
+      ACTIVATION_WINDOW_MS
+    );
+    if (!limiter.allowed) return tooManyAttempts(res, limiter.retryAfterMs);
+
+    try {
+      const mahasiswa = await prisma.mahasiswa.findUnique({ where: { nim: cleanNim } });
+
+      if (!mahasiswa || !isActivated(mahasiswa)) {
+        return res.status(401).json({
+          success: false,
+          message: "NIM atau password salah, atau akun belum diaktivasi.",
+        });
+      }
+
+      // Password diminta agar tautan verifikasi tidak bisa dipicu orang lain.
+      const passwordMatch = await bcrypt.compare(req.body.password, mahasiswa.password);
+      if (!passwordMatch) {
+        return res.status(401).json({ success: false, message: "NIM atau password salah." });
+      }
+
+      if (mahasiswa.emailVerifiedAt) {
+        return res.json({
+          success: true,
+          message: "Email sudah terverifikasi. Silakan login.",
+          data: { emailVerification: "already-verified" },
+        });
+      }
+
+      const emailVerification = await sendStudentVerificationEmail(mahasiswa, requestOrigin(req));
+
+      return res.json({
+        success: true,
+        message: verificationMessage(emailVerification.status),
+        data: {
+          email: maskEmail(mahasiswa.email),
+          emailVerification: emailVerification.status,
+          ...(emailVerification.devVerificationUrl
+            ? { devVerificationUrl: emailVerification.devVerificationUrl }
+            : {}),
+        },
+      });
+    } catch (err) {
+      console.error("[AUTH] Resend-verification error:", err);
+      return res.status(500).json({ success: false, message: "Terjadi kesalahan server." });
     }
   }
 );
@@ -732,6 +1036,17 @@ router.post("/login", loginValidation, async (req, res) => {
       if (mahasiswa && isActivated(mahasiswa)) {
         const passwordMatch = await bcrypt.compare(password, mahasiswa.password);
         if (passwordMatch) {
+          // Login baru boleh setelah email terdaftar diverifikasi lewat tautan
+          // yang dikirim saat aktivasi.
+          if (!mahasiswa.emailVerifiedAt) {
+            return res.status(403).json({
+              success: false,
+              code: "EMAIL_NOT_VERIFIED",
+              message:
+                "Email Anda belum diverifikasi. Buka tautan verifikasi yang dikirim ke email terdaftar, lalu login kembali.",
+            });
+          }
+
           const token = signMahasiswaToken(mahasiswa);
           const { password: _, ...mahasiswaSafe } = mahasiswa;
 

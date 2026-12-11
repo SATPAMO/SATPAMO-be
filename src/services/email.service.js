@@ -39,8 +39,8 @@ function createTransporter() {
 async function sendActivationEmail({ to, name, nim, activationUrl }) {
   const transporter = createTransporter();
 
-  const appName = "SAMA - Sistem Absensi Mahasiswa Akademik";
-  const senderEmail = process.env.SMTP_USER || process.env.EMAIL_USER || "noreply@sama.kampus.ac.id";
+  const appName = "Satpamo";
+  const senderEmail = process.env.SMTP_USER || process.env.EMAIL_USER || "noreply@satpamo.ac.id";
 
   const htmlContent = `
   <!DOCTYPE html>
@@ -67,8 +67,8 @@ async function sendActivationEmail({ to, name, nim, activationUrl }) {
   <body>
     <div class="container">
       <div class="header">
-        <h1>SAMA Kampus</h1>
-        <p>Sistem Absensi Mahasiswa & Akademik</p>
+        <h1>Satpamo</h1>
+        <p>Sistem Absensi Terpadu Pemantauan Akademik Mahasiswa Online</p>
       </div>
       <div class="content">
         <div class="greeting">Halo, ${name}! 👋</div>
@@ -124,7 +124,7 @@ async function sendActivationEmail({ to, name, nim, activationUrl }) {
     to,
     subject: `Aktivasi Akun Mahasiswa - ${name} (${nim})`,
     html: htmlContent,
-    text: `Halo ${name} (${nim}), silakan aktivasi akun SAMA Anda melalui tautan berikut: ${activationUrl} (berlaku 24 jam).`,
+    text: `Halo ${name} (${nim}), silakan aktivasi akun SATPAMO Anda melalui tautan berikut: ${activationUrl} (berlaku 24 jam).`,
   };
 
   const info = await transporter.sendMail(mailOptions);
@@ -146,8 +146,8 @@ async function sendActivationEmail({ to, name, nim, activationUrl }) {
 async function sendVerificationEmail({ to, name, nim, verifyUrl }) {
   const transporter = createTransporter();
 
-  const appName = "SAMA - Sistem Absensi Mahasiswa Akademik";
-  const senderEmail = process.env.SMTP_USER || process.env.EMAIL_USER || "noreply@sama.kampus.ac.id";
+  const appName = "Satpamo";
+  const senderEmail = process.env.SMTP_USER || process.env.EMAIL_USER || "noreply@satpamo.ac.id";
 
   const htmlContent = `
   <!DOCTYPE html>
@@ -174,12 +174,12 @@ async function sendVerificationEmail({ to, name, nim, verifyUrl }) {
   <body>
     <div class="container">
       <div class="header">
-        <h1>SAMA Kampus</h1>
-        <p>Sistem Absensi Mahasiswa & Akademik</p>
+        <h1>Satpamo</h1>
+        <p>Sistem Absensi Terpadu Pemantauan Akademik Mahasiswa Online</p>
       </div>
       <div class="content">
         <div class="greeting">Halo, ${name}! 👋</div>
-        <p>Akun SAMA Anda sudah aktif dan bisa langsung digunakan untuk login. Langkah terakhir: verifikasi bahwa alamat email ini benar milik Anda.</p>
+        <p>Akun SATPAMO Anda sudah aktif. Sebelum bisa login, verifikasi dulu bahwa alamat email ini benar milik Anda.</p>
 
         <div class="info-box">
           <strong>Detail Akun:</strong><br>
@@ -223,9 +223,9 @@ async function sendVerificationEmail({ to, name, nim, verifyUrl }) {
   const mailOptions = {
     from: `"${appName}" <${senderEmail}>`,
     to,
-    subject: `Verifikasi Email Akun SAMA - ${name} (${nim})`,
+    subject: `Verifikasi Email Akun Satpamo - ${name} (${nim})`,
     html: htmlContent,
-    text: `Halo ${name} (${nim}), verifikasi email akun SAMA Anda melalui tautan berikut: ${verifyUrl} (berlaku 24 jam).`,
+    text: `Halo ${name} (${nim}), verifikasi email akun Satpamo Anda melalui tautan berikut: ${verifyUrl} (berlaku 24 jam).`,
   };
 
   const info = await transporter.sendMail(mailOptions);

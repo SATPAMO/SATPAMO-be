@@ -1,10 +1,60 @@
 const express = require("express");
+const multer = require("multer");
 const { body, query, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
 const { authenticate } = require("../middleware/auth");
 const { normalizeEmail } = require("../lib/activation");
+const { parseCsvString, parseExcelBuffer } = require("../lib/scheduleValidator");
 
 const router = express.Router();
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }, // max 10MB
+});
+
+/**
+ * Upsert satu batch mahasiswa ke database master.
+ * Email selalu dipaksa null: email pribadi hanya boleh diisi mahasiswa
+ * sendiri lewat halaman aktivasi, bukan oleh pengimpor.
+ */
+async function importStudents(students) {
+  const results = { inserted: 0, updated: 0, errors: [] };
+
+  for (const s of students) {
+    const nim = String(s.nim || "").trim();
+    const name = String(s.name || s.nama || s.nama_mahasiswa || "").trim();
+    const jurusan = String(s.jurusan || s.prodi || "").trim();
+    const semester = parseInt(s.semester) || 1;
+
+    if (!nim || !name || !jurusan) {
+      results.errors.push({ nim, reason: "NIM, Nama, dan Jurusan wajib diisi." });
+      continue;
+    }
+
+    try {
+      const existing = await prisma.mahasiswa.findUnique({ where: { nim } });
+
+      if (existing) {
+        // Password & email milik mahasiswa tidak pernah ditimpa oleh import.
+        await prisma.mahasiswa.update({
+          where: { nim },
+          data: { name, jurusan, semester },
+        });
+        results.updated++;
+      } else {
+        await prisma.mahasiswa.create({
+          data: { nim, name, email: null, jurusan, semester, password: "" },
+        });
+        results.inserted++;
+      }
+    } catch (err) {
+      results.errors.push({ nim, reason: err.message });
+    }
+  }
+
+  return results;
+}
 
 // ─── GET /api/mahasiswa/public ────────────────────────────────────────────────
 // Daftar mahasiswa publik untuk dropdown presensi (nim, name, jurusan)
@@ -21,8 +71,56 @@ router.get("/public", async (_req, res) => {
   }
 });
 
+// ─── POST /api/mahasiswa/import-file ─────────────────────────────────────────
+// Import daftar mahasiswa dari file .xlsx / .xls / .csv ke database master (upsert).
+// Multipart field 'file'. Kolom: nim, nama, jurusan, semester (jurusan wajib).
+// Email pribadi tidak diterima dari import — diisi mahasiswa saat aktivasi.
+router.post("/import-file", authenticate, upload.single("file"), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({
+      success: false,
+      message: "File tidak ditemukan. Unggah file .xlsx, .xls, atau .csv pada field 'file'.",
+    });
+  }
+
+  const originalName = (req.file.originalname || "").toLowerCase();
+  const isExcel =
+    originalName.endsWith(".xlsx") ||
+    originalName.endsWith(".xls") ||
+    req.file.mimetype.includes("sheet") ||
+    req.file.mimetype.includes("excel");
+
+  try {
+    const rows = isExcel
+      ? parseExcelBuffer(req.file.buffer)
+      : parseCsvString(req.file.buffer.toString("utf-8"));
+
+    if (!rows || rows.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "Data kosong atau format tidak dikenali. Pastikan file memiliki header nim, nama, dan jurusan.",
+      });
+    }
+
+    const results = await importStudents(rows);
+
+    return res.json({
+      success: true,
+      message: `Import selesai. ${results.inserted} data baru, ${results.updated} data diperbarui, ${results.errors.length} gagal.`,
+      data: results,
+    });
+  } catch (err) {
+    console.error("[MAHASISWA] POST /import-file error:", err);
+    return res.status(500).json({
+      success: false,
+      message: "Gagal memproses file: " + err.message,
+    });
+  }
+});
+
 // ─── POST /api/mahasiswa/import-csv ──────────────────────────────────────────
-// Import daftar mahasiswa dari CSV ke database master (upsert)
+// Import daftar mahasiswa dari JSON ke database master (upsert)
 // Body: { students: [{ nim, name, jurusan, semester }] }
 // Email pribadi tidak diterima dari import — diisi mahasiswa saat aktivasi.
 router.post("/import-csv", authenticate, async (req, res) => {
@@ -35,45 +133,7 @@ router.post("/import-csv", authenticate, async (req, res) => {
     });
   }
 
-  const results = { inserted: 0, updated: 0, errors: [] };
-
-  for (const s of students) {
-    const nim = String(s.nim || "").trim();
-    const name = String(s.name || s.nama || "").trim();
-    const jurusan = String(s.jurusan || "").trim();
-    const semester = parseInt(s.semester) || 1;
-    // Email diabaikan — diisi sendiri oleh mahasiswa saat aktivasi.
-    const email = null;
-
-    if (!nim || !name || !jurusan) {
-      results.errors.push({ nim, reason: "NIM, Nama, dan Jurusan wajib diisi." });
-      continue;
-    }
-
-    try {
-      const existing = await prisma.mahasiswa.findUnique({ where: { nim } });
-
-      if (existing) {
-        // Update data tapi jangan timpa password & email yang sudah diisi mahasiswa
-        await prisma.mahasiswa.update({
-          where: { nim },
-          data: {
-            name,
-            jurusan,
-            semester,
-          },
-        });
-        results.updated++;
-      } else {
-        await prisma.mahasiswa.create({
-          data: { nim, name, email, jurusan, semester, password: "" },
-        });
-        results.inserted++;
-      }
-    } catch (err) {
-      results.errors.push({ nim, reason: err.message });
-    }
-  }
+  const results = await importStudents(students);
 
   return res.json({
     success: true,
@@ -112,6 +172,11 @@ router.get("/", async (req, res) => {
         nim: true,
         name: true,
         email: true,
+        // Password tidak dikirim; hanya penanda apakah akun sudah diaktivasi
+        // (password terisi). Email saja TIDAK cukup — ada baris lama hasil
+        // seed yang punya email tetapi password-nya masih kosong.
+        password: true,
+        emailVerifiedAt: true,
         jurusan: true,
         semester: true,
         createdAt: true,
@@ -119,7 +184,12 @@ router.get("/", async (req, res) => {
       },
     });
 
-    return res.json({ success: true, data: mahasiswas, total: mahasiswas.length });
+    const enriched = mahasiswas.map(({ password, ...rest }) => ({
+      ...rest,
+      isActivated: Boolean(password && password.trim() !== ""),
+    }));
+
+    return res.json({ success: true, data: enriched, total: enriched.length });
   } catch (err) {
     console.error("[MAHASISWA] GET / error:", err);
     return res.status(500).json({ success: false, message: "Terjadi kesalahan server." });
@@ -133,6 +203,7 @@ async function fetchStudentEnrollments(mahasiswaId) {
       kelas: {
         include: {
           dosen: { select: { id: true, username: true, email: true } },
+          mataKuliah: true,
           jadwals: { orderBy: { hari: "asc" } },
           _count: { select: { mahasiswas: true } },
         },
@@ -163,6 +234,8 @@ router.get("/me/jadwal", async (req, res) => {
           kelasId: e.kelas.id,
           kodeKelas: e.kelas.kode,
           namaKelas: e.kelas.nama,
+          mataKuliah: e.kelas.mataKuliah,
+          sks: e.kelas.mataKuliah ? e.kelas.mataKuliah.sks : null,
           dosen: e.kelas.dosen ? e.kelas.dosen.username : null,
           hari: j.hari,
           jamMulai: j.jamMulai,
@@ -203,6 +276,8 @@ router.get("/me/kelas", async (req, res) => {
       nama: e.kelas.nama,
       deskripsi: e.kelas.deskripsi,
       dosen: e.kelas.dosen,
+      mataKuliah: e.kelas.mataKuliah,
+      sks: e.kelas.mataKuliah ? e.kelas.mataKuliah.sks : null,
       jadwals: e.kelas.jadwals,
       totalMahasiswa: e.kelas._count.mahasiswas,
       enrolledAt: e.enrolledAt,
@@ -238,6 +313,8 @@ router.get("/me/krs", async (req, res) => {
       deskripsi: e.kelas.deskripsi,
       dosen: e.kelas.dosen ? e.kelas.dosen.username : null,
       dosenDetail: e.kelas.dosen,
+      mataKuliah: e.kelas.mataKuliah,
+      sks: e.kelas.mataKuliah ? e.kelas.mataKuliah.sks : 3,
       jadwals: e.kelas.jadwals,
       totalMahasiswa: e.kelas._count.mahasiswas,
       enrolledAt: e.enrolledAt,

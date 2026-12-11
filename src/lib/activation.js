@@ -83,7 +83,16 @@ function createVerifyEmailToken(mahasiswa) {
   );
 }
 
-function buildVerifyEmailUrl(token) {
+function buildVerifyEmailUrl(token, apiBaseUrl) {
+  // Tautan harus mengarah ke server yang benar-benar bisa dijangkau perangkat
+  // pembaca email (HP), bukan localhost. Utamakan origin request yang dipakai
+  // aplikasi saat aktivasi.
+  const base = String(apiBaseUrl || process.env.PUBLIC_API_URL || "")
+    .trim()
+    .replace(/\/$/, "");
+
+  if (base) return `${base}/api/auth/verify-email?token=${token}`;
+
   return `${getClientUrl()}/verifikasi-email?token=${token}`;
 }
 

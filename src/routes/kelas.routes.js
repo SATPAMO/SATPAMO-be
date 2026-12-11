@@ -1,10 +1,8 @@
 const express = require("express");
 const multer = require("multer");
-const jwt = require("jsonwebtoken");
 const { body, param, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
 const { authenticate } = require("../middleware/auth");
-const { sendActivationEmail } = require("../services/email.service");
 const {
   VALID_HARI,
   parseCsvString,
@@ -12,6 +10,7 @@ const {
   checkScheduleConflict,
 } = require("../lib/scheduleValidator");
 const { getPengaturanKuota } = require("../lib/pengaturanKuota");
+const { getActiveGeofence } = require("../lib/geofence");
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -62,6 +61,9 @@ router.get("/", async (req, res) => {
       where,
       include: {
         dosen: { select: { id: true, username: true, email: true } },
+        mataKuliah: {
+          select: { id: true, kode: true, nama: true, sks: true, jurusan: true, semester: true },
+        },
         jadwals: true,
         _count: {
           select: {
@@ -81,6 +83,7 @@ router.get("/", async (req, res) => {
         nama: k.nama,
         deskripsi: k.deskripsi,
         dosen: k.dosen,
+        mataKuliah: k.mataKuliah,
         jadwals: k.jadwals,
         totalMahasiswa: k._count.mahasiswas,
         totalPresensi: k._count.attendances,
@@ -106,6 +109,7 @@ router.get("/:id", async (req, res) => {
       where: { id },
       include: {
         dosen: { select: { id: true, username: true, email: true } },
+        mataKuliah: true,
         jadwals: {
           orderBy: { hari: "asc" },
         },
@@ -155,6 +159,16 @@ router.get("/:id", async (req, res) => {
             ? { pertemuanKe: latestAttSession.pertemuanKe }
             : { date: latestAttSession.date }),
         },
+        select: {
+          id: true,
+          mahasiswaId: true,
+          status: true,
+          checkIn: true,
+          notes: true,
+          isLocationValid: true,
+          pertemuanKe: true,
+          hasPhoto: true,
+        },
       });
 
       const attMap = new Map();
@@ -176,6 +190,7 @@ router.get("/:id", async (req, res) => {
           checkIn: att ? att.checkIn : null,
           photo: att ? att.photo : null,
           notes: att ? att.notes : null,
+          hasPhoto: Boolean(att?.hasPhoto),
           isLocationValid: att ? att.isLocationValid : false,
           pertemuanKe: att?.pertemuanKe ?? latestAttSession.pertemuanKe ?? 1,
         };
@@ -367,14 +382,13 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
       ).trim();
       // Email sengaja diabaikan: email pribadi hanya diisi mahasiswa saat aktivasi,
       // supaya dosen/importir tidak bisa mem-pre-fill lalu mengklaim email orang lain.
-      const email = null;
       const jurusan = String(row.jurusan || row.prodi || "").trim();
       const semester = parseInt(row.semester) || 1;
 
       if (nim) {
         const isDupStudent = group.students.some((s) => s.nim === nim);
         if (!isDupStudent) {
-          group.students.push({ nim, name: studentName, email, jurusan, semester });
+          group.students.push({ nim, name: studentName, jurusan, semester });
         }
       }
     }
@@ -387,10 +401,6 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
       });
     }
 
-    const shouldBlastEmail =
-      req.body.sendActivationEmail === "true" ||
-      req.body.sendActivationEmail === true;
-
     const summary = {
       totalRows: rawRows.length,
       classesProcessed: classGroups.size,
@@ -401,7 +411,6 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
       studentsUpdated: 0,
       studentsEnrolled: 0,
       alreadyEnrolled: 0,
-      emailsSent: 0,
       errors: [],
     };
 
@@ -496,12 +505,14 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
             where: { nim: s.nim },
           });
 
+          // Email & password tidak pernah ditulis dari import: keduanya hanya
+          // boleh diisi mahasiswa sendiri lewat alur aktivasi (NIM + nama).
           if (!mhs) {
             mhs = await prisma.mahasiswa.create({
               data: {
                 nim: s.nim,
                 name: s.name || `Mahasiswa ${s.nim}`,
-                email: s.email || null,
+                email: null,
                 jurusan: s.jurusan || "Umum",
                 semester: s.semester || 1,
                 password: "",
@@ -515,7 +526,6 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
                 ...(s.name ? { name: s.name } : {}),
                 ...(s.jurusan ? { jurusan: s.jurusan } : {}),
                 ...(s.semester ? { semester: s.semester } : {}),
-                ...(s.email && s.email !== mhs.email ? { email: s.email } : {}),
               },
             });
             summary.studentsUpdated++;
@@ -542,42 +552,6 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
           } else {
             summary.alreadyEnrolled++;
           }
-
-          // Kirim email aktivasi jika opsi blast email aktif dan akun belum memiliki password
-          if (
-            shouldBlastEmail &&
-            mhs.email &&
-            (!mhs.password || mhs.password.trim() === "")
-          ) {
-            try {
-              const activationToken = jwt.sign(
-                {
-                  type: "ACCOUNT_ACTIVATION",
-                  mahasiswaId: mhs.id,
-                  nim: mhs.nim,
-                  email: mhs.email,
-                },
-                process.env.JWT_SECRET,
-                { expiresIn: "24h" }
-              );
-              const clientUrl =
-                process.env.CLIENT_APP_URL || "http://localhost:5173";
-              const activationUrl = `${clientUrl}/aktivasi?token=${activationToken}`;
-
-              await sendActivationEmail({
-                to: mhs.email,
-                name: mhs.name,
-                nim: mhs.nim,
-                activationUrl,
-              });
-              summary.emailsSent++;
-            } catch (mailErr) {
-              console.warn(
-                `[KELAS] Gagal mengirim email aktivasi ke ${mhs.email}:`,
-                mailErr.message
-              );
-            }
-          }
         } catch (studentErr) {
           summary.errors.push({
             kode: kodeKelas,
@@ -590,7 +564,7 @@ router.post(["/import-csv", "/import-file"], upload.single("file"), async (req, 
 
     return res.json({
       success: true,
-      message: `Import file berhasil. ${summary.classesCreated} kelas dibuat, ${summary.classesUpdated} kelas diperbarui, ${summary.schedulesCreated} jadwal ditambahkan, ${summary.studentsEnrolled} mahasiswa didaftarkan${summary.emailsSent > 0 ? `, dan ${summary.emailsSent} email aktivasi dikirim` : ""}.`,
+      message: `Import file berhasil. ${summary.classesCreated} kelas dibuat, ${summary.classesUpdated} kelas diperbarui, ${summary.schedulesCreated} jadwal ditambahkan, ${summary.studentsEnrolled} mahasiswa didaftarkan.`,
       data: summary,
     });
   } catch (err) {
@@ -608,7 +582,8 @@ router.post(
   "/",
   [
     body("kode").trim().notEmpty().withMessage("Kode kelas wajib diisi"),
-    body("nama").trim().notEmpty().withMessage("Nama kelas/mata kuliah wajib diisi"),
+    body("nama").optional({ values: "falsy" }).trim(),
+    body("mataKuliahId").optional({ values: "falsy" }).trim(),
     body("deskripsi").optional().trim(),
     body("jadwals").optional().isArray().withMessage("Jadwals harus berupa array"),
   ],
@@ -618,10 +593,27 @@ router.post(
       return res.status(400).json({ success: false, errors: errors.array() });
     }
 
-    const { kode, nama, deskripsi, jadwals, dosenId } = req.body;
+    const { kode, nama, deskripsi, jadwals, dosenId, mataKuliahId } = req.body;
     const targetDosenId = req.user.role === "ADMIN" && dosenId ? dosenId : req.user.id;
 
     try {
+      // Mata kuliah opsional: kelas lama tetap boleh berdiri sendiri.
+      let matkul = null;
+      if (mataKuliahId) {
+        matkul = await prisma.mataKuliah.findUnique({ where: { id: mataKuliahId } });
+        if (!matkul) {
+          return res.status(404).json({ success: false, message: "Mata kuliah tidak ditemukan." });
+        }
+      }
+
+      const namaKelas = String(nama || "").trim() || matkul?.nama || "";
+      if (!namaKelas) {
+        return res.status(400).json({
+          success: false,
+          message: "Nama kelas atau mata kuliah wajib diisi.",
+        });
+      }
+
       // Cek apakah kode sudah dipakai
       const existing = await prisma.kelas.findUnique({ where: { kode } });
       if (existing) {
@@ -636,9 +628,10 @@ router.post(
         const created = await tx.kelas.create({
           data: {
             kode,
-            nama,
+            nama: namaKelas,
             deskripsi: deskripsi || null,
             dosenId: targetDosenId,
+            mataKuliahId: matkul ? matkul.id : null,
           },
         });
 
@@ -660,6 +653,7 @@ router.post(
           where: { id: created.id },
           include: {
             jadwals: true,
+            mataKuliah: true,
             dosen: { select: { id: true, username: true, email: true } },
           },
         });
@@ -684,6 +678,7 @@ router.put(
   [
     body("kode").optional().trim().notEmpty().withMessage("Kode kelas tidak boleh kosong"),
     body("nama").optional().trim().notEmpty().withMessage("Nama kelas tidak boleh kosong"),
+    body("mataKuliahId").optional({ nullable: true }).trim(),
     body("deskripsi").optional().trim(),
   ],
   async (req, res) => {
@@ -693,7 +688,7 @@ router.put(
     }
 
     const { id } = req.params;
-    const { kode, nama, deskripsi } = req.body;
+    const { kode, nama, deskripsi, mataKuliahId } = req.body;
 
     try {
       const { error } = await checkKelasAccess(id, req.user);
@@ -712,15 +707,31 @@ router.put(
         }
       }
 
+      // undefined = tidak diubah, null/"" = lepaskan relasi mata kuliah.
+      let nextMataKuliahId;
+      if (mataKuliahId !== undefined) {
+        if (!mataKuliahId) {
+          nextMataKuliahId = null;
+        } else {
+          const matkul = await prisma.mataKuliah.findUnique({ where: { id: mataKuliahId } });
+          if (!matkul) {
+            return res.status(404).json({ success: false, message: "Mata kuliah tidak ditemukan." });
+          }
+          nextMataKuliahId = matkul.id;
+        }
+      }
+
       const updated = await prisma.kelas.update({
         where: { id },
         data: {
           ...(kode ? { kode } : {}),
           ...(nama ? { nama } : {}),
           ...(deskripsi !== undefined ? { deskripsi } : {}),
+          ...(nextMataKuliahId !== undefined ? { mataKuliahId: nextMataKuliahId } : {}),
         },
         include: {
           jadwals: true,
+          mataKuliah: true,
           dosen: { select: { id: true, username: true, email: true } },
         },
       });
@@ -1087,8 +1098,6 @@ router.post("/:id/mahasiswa/import-csv", async (req, res) => {
       const name = String(s.name || s.nama || "").trim();
       const jurusan = String(s.jurusan || "").trim();
       const semester = parseInt(s.semester) || 1;
-      // Email diabaikan — diisi sendiri oleh mahasiswa saat aktivasi.
-      const email = null;
 
       if (!nim || !name || !jurusan) {
         summary.errors.push({ nim, reason: "NIM, Nama, dan Jurusan wajib diisi." });
@@ -1098,7 +1107,8 @@ router.post("/:id/mahasiswa/import-csv", async (req, res) => {
       let mahasiswaId;
 
       try {
-        // Upsert ke tabel master mahasiswas
+        // Upsert ke tabel master mahasiswas. Email & password tidak disentuh:
+        // keduanya hanya diisi mahasiswa sendiri lewat alur aktivasi.
         const existing = await prisma.mahasiswa.findUnique({ where: { nim } });
 
         if (existing) {
@@ -1108,14 +1118,13 @@ router.post("/:id/mahasiswa/import-csv", async (req, res) => {
               name,
               jurusan,
               semester,
-              ...(email && email !== existing.email ? { email } : {}),
             },
           });
           mahasiswaId = existing.id;
           summary.updated++;
         } else {
           const created = await prisma.mahasiswa.create({
-            data: { nim, name, email, jurusan, semester, password: "" },
+            data: { nim, name, email: null, jurusan, semester, password: "" },
           });
           mahasiswaId = created.id;
           summary.imported++;
@@ -1456,17 +1465,33 @@ router.get("/:id/attendance", async (req, res) => {
     const todayWIB = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(new Date());
     const targetDateStr = date && date !== "undefined" ? date : todayWIB;
     const targetDate = new Date(`${targetDateStr}T00:00:00.000Z`);
-    const targetPertemuan = pertemuanKe ? parseInt(pertemuanKe, 10) : null;
+    let targetPertemuan = pertemuanKe ? parseInt(pertemuanKe, 10) : null;
+
+    // Tanpa pertemuanKe eksplisit, pakai sesi yang masih berjalan (sesi yang
+    // dibuka dosen hari ini), lalu sesi terbaru pada tanggal tersebut.
+    if (targetPertemuan === null) {
+      const activeSession = getActiveGeofence(id);
+      const activeDay = activeSession.updatedAt ? String(activeSession.updatedAt).slice(0, 10) : null;
+      if (activeSession.pertemuanKe && activeDay === targetDateStr && activeSession.sessionOpen !== false) {
+        targetPertemuan = Number(activeSession.pertemuanKe);
+      } else {
+        const latest = await prisma.attendance.findFirst({
+          where: { kelasId: id, date: targetDate, pertemuanKe: { not: null } },
+          orderBy: [{ pertemuanKe: "desc" }, { createdAt: "desc" }],
+          select: { pertemuanKe: true },
+        });
+        if (latest?.pertemuanKe) targetPertemuan = latest.pertemuanKe;
+      }
+    }
 
     const enrolledMembers = await prisma.kelasMahasiswa.findMany({
       where: { kelasId: id },
-      include: {
+      select: {
         mahasiswa: {
           select: {
             id: true,
             nim: true,
             name: true,
-            email: true,
             jurusan: true,
             semester: true,
           },
@@ -1475,13 +1500,30 @@ router.get("/:id/attendance", async (req, res) => {
       orderBy: { mahasiswa: { name: "asc" } },
     });
 
-    const attendanceFilter = {
-      kelasId: id,
-      ...(targetPertemuan !== null ? { pertemuanKe: targetPertemuan } : { date: targetDate }),
-    };
+    // Sesi = satu pertemuan. Record lama tanpa pertemuanKe tetap terbaca lewat
+    // filter tanggal agar halaman tidak kosong pada data historis.
+    const attendanceFilter = targetPertemuan !== null
+      ? { kelasId: id, date: targetDate, pertemuanKe: targetPertemuan }
+      : { kelasId: id, date: targetDate };
 
+    // Kolom dipilih eksplisit: `photo` berukuran mediumText dan polling menjadikan
+    // payload penuh (belasan foto base64) sangat berat untuk halaman ini.
     const attendances = await prisma.attendance.findMany({
       where: attendanceFilter,
+      select: {
+        id: true,
+        mahasiswaId: true,
+        status: true,
+        checkIn: true,
+        checkOut: true,
+        notes: true,
+        latitude: true,
+        longitude: true,
+        distance: true,
+        isLocationValid: true,
+        aiVerification: true,
+        pertemuanKe: true,
+      },
     });
 
     const attendanceMap = new Map();
@@ -1503,7 +1545,8 @@ router.get("/:id/attendance", async (req, res) => {
         checkIn: att ? att.checkIn : null,
         checkOut: att ? att.checkOut : null,
         notes: att ? att.notes : "",
-        photo: att ? att.photo : null,
+        photo: null,
+        hasPhoto: Boolean(att?.hasPhoto),
         latitude: att ? att.latitude : null,
         longitude: att ? att.longitude : null,
         distance: att ? att.distance : null,
@@ -1512,7 +1555,6 @@ router.get("/:id/attendance", async (req, res) => {
         pertemuanKe: att?.pertemuanKe ?? targetPertemuan ?? 1,
       };
     });
-
     const stats = {
       total: roster.length,
       present: roster.filter((r) => r.status === "PRESENT").length,
@@ -1533,7 +1575,7 @@ router.get("/:id/attendance", async (req, res) => {
         jadwals: kelas.jadwals,
       },
       jadwal: kelas.jadwals?.[0] || null,
-      pertemuanKe: targetPertemuan ?? 1,
+      pertemuanKe: targetPertemuan ?? roster[0]?.pertemuanKe ?? 1,
       stats,
       students: roster,
       data: roster,
@@ -1548,6 +1590,101 @@ router.get("/:id/attendance", async (req, res) => {
   } catch (err) {
     console.error("[KELAS] GET /:id/attendance error:", err);
     return res.status(500).json({ success: false, message: "Gagal memuat absensi kelas: " + err.message });
+  }
+});
+
+// ─── GET /api/kelas/:id/attendance/feed ─────────────────────────────────────
+// Activity feed ringan: hanya presensi yang sudah check-in pada sesi berjalan.
+router.get("/:id/attendance/feed", async (req, res) => {
+  const { id } = req.params;
+  const { date, pertemuanKe, limit = 10 } = req.query;
+
+  try {
+    const { error } = await checkKelasAccess(id, req.user);
+    if (error) return res.status(error.status).json({ success: false, message: error.message });
+
+    const todayWIB = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta" }).format(new Date());
+    const targetDateStr = date && date !== "undefined" ? date : todayWIB;
+    const targetDate = new Date(`${targetDateStr}T00:00:00.000Z`);
+    let targetPertemuan = pertemuanKe ? parseInt(pertemuanKe, 10) : null;
+
+    if (targetPertemuan === null) {
+      const activeSession = getActiveGeofence(id);
+      const activeDay = activeSession.updatedAt ? String(activeSession.updatedAt).slice(0, 10) : null;
+      if (activeSession.pertemuanKe && activeDay === targetDateStr && activeSession.sessionOpen !== false) {
+        targetPertemuan = Number(activeSession.pertemuanKe);
+      } else {
+        const latest = await prisma.attendance.findFirst({
+          where: { kelasId: id, date: targetDate, pertemuanKe: { not: null } },
+          orderBy: [{ pertemuanKe: "desc" }, { createdAt: "desc" }],
+          select: { pertemuanKe: true },
+        });
+        if (latest?.pertemuanKe) targetPertemuan = latest.pertemuanKe;
+      }
+    }
+
+    const items = await prisma.attendance.findMany({
+      where: {
+        kelasId: id,
+        date: targetDate,
+        ...(targetPertemuan !== null ? { pertemuanKe: targetPertemuan } : {}),
+        checkIn: { not: null },
+      },
+      select: {
+        id: true,
+        mahasiswaId: true,
+        checkIn: true,
+        status: true,
+        distance: true,
+        isLocationValid: true,
+        hasPhoto: true,
+        mahasiswa: { select: { nim: true, name: true } },
+      },
+      orderBy: [{ checkIn: "desc" }],
+      take: Math.min(Math.max(parseInt(limit, 10) || 10, 1), 50),
+    });
+
+    const feed = items.map((item) => ({
+      id: item.id,
+      mahasiswaId: item.mahasiswaId,
+      nim: item.mahasiswa?.nim ?? null,
+      name: item.mahasiswa?.name ?? "-",
+      checkIn: item.checkIn,
+      status: item.status,
+      distance: item.distance,
+      isLocationValid: item.isLocationValid,
+      hasPhoto: Boolean(item.hasPhoto),
+    }));
+
+    return res.json({ success: true, data: { date: targetDateStr, pertemuanKe: targetPertemuan, feed } });
+  } catch (err) {
+    console.error("[KELAS] GET /:id/attendance/feed error:", err);
+    return res.status(500).json({ success: false, message: "Gagal memuat aktivitas presensi: " + err.message });
+  }
+});
+
+// ─── GET /api/kelas/:id/attendance/:attendanceId/photo ──────────────────────
+// Foto bukti presensi diambil terpisah agar payload polling tetap ringan.
+router.get("/:id/attendance/:attendanceId/photo", async (req, res) => {
+  const { id, attendanceId } = req.params;
+
+  try {
+    const { error } = await checkKelasAccess(id, req.user);
+    if (error) return res.status(error.status).json({ success: false, message: error.message });
+
+    const record = await prisma.attendance.findFirst({
+      where: { id: attendanceId, kelasId: id },
+      select: { photo: true },
+    });
+
+    if (!record?.photo) {
+      return res.status(404).json({ success: false, message: "Foto presensi tidak tersedia." });
+    }
+
+    return res.json({ success: true, data: { photo: record.photo } });
+  } catch (err) {
+    console.error("[KELAS] GET /:id/attendance/:attendanceId/photo error:", err);
+    return res.status(500).json({ success: false, message: "Gagal memuat foto presensi: " + err.message });
   }
 });
 

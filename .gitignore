@@ -49,6 +49,7 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+dummy_import_kelas.csv
 
 # Agents
 

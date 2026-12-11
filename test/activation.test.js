@@ -87,6 +87,13 @@ describe("Email verification token", () => {
       "http://localhost:5173/verifikasi-email?token=abc.def"
     );
   });
+
+  it("builds a verification URL on the API origin when one is provided", () => {
+    assert.strictEqual(
+      buildVerifyEmailUrl("abc.def", "http://192.168.100.12:3001"),
+      "http://192.168.100.12:3001/api/auth/verify-email?token=abc.def"
+    );
+  });
 });
 
 describe("Rate limiter", () => {
