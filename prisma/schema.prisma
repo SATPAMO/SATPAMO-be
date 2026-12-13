@@ -50,6 +50,7 @@ model Mahasiswa {
   attendances     Attendance[]
   kelasMahasiswas KelasMahasiswa[]
   notifications   Notification[]
+  pengajuanIzin   PengajuanIzin[]
 
   @@map("mahasiswas")
 }
@@ -93,6 +94,7 @@ model Kelas {
   notifications Notification[]
   pengaturan    PengaturanKuota?
   sesi          SesiPresensi?
+  pengajuanIzin PengajuanIzin[]
 
   @@index([mataKuliahId])
   @@map("kelas")
@@ -181,6 +183,49 @@ enum AttendanceStatus {
   ABSENT
   IZIN
   SAKIT
+}
+
+// ─────────────────────────────────────────────
+// PengajuanIzin — Permohonan izin/sakit/cuti mahasiswa
+// Disetujui dosen -> otomatis menulis Attendance IZIN/SAKIT.
+// ─────────────────────────────────────────────
+model PengajuanIzin {
+  id             String              @id @default(cuid())
+  mahasiswaId    String
+  kelasId        String
+  jenis          JenisPengajuanIzin
+  status         StatusPengajuanIzin @default(PENDING)
+  tanggalMulai   DateTime            @db.Date
+  tanggalSelesai DateTime            @db.Date
+  alasan         String              @db.Text
+  fileName       String?
+  fileMime       String?
+  fileData       String?             @db.MediumText
+  catatanDosen   String?             @db.Text
+  reviewedBy     String?
+  reviewedAt     DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  mahasiswa Mahasiswa @relation(fields: [mahasiswaId], references: [id], onDelete: Cascade)
+  kelas     Kelas     @relation(fields: [kelasId], references: [id], onDelete: Cascade)
+
+  @@index([mahasiswaId, createdAt])
+  @@index([kelasId, status])
+  @@index([status, createdAt])
+  @@map("pengajuan_izin")
+}
+
+enum JenisPengajuanIzin {
+  IZIN
+  SAKIT
+  CUTI
+}
+
+enum StatusPengajuanIzin {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 // ─────────────────────────────────────────────

@@ -12,6 +12,7 @@ const matakuliahRoutes   = require("./routes/matakuliah.routes");
 const faceRoutes         = require("./routes/face.routes");
 const notificationRoutes = require("./routes/notification.routes");
 const pengaturanRoutes   = require("./routes/pengaturan.routes");
+const pengajuanIzinRoutes = require("./routes/pengajuanIzin.routes");
 const { startPhotoRetentionJob } = require("./lib/photoRetention");
 const { startSessionSweepJob } = require("./lib/sessionSweep");
 const { loadSessions } = require("./lib/sessionStore");
@@ -53,6 +54,8 @@ app.use("/api/matakuliah",    matakuliahRoutes);
 app.use("/api/face",          faceRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/pengaturan",    pengaturanRoutes);
+// Pengajuan izin/sakit/cuti mahasiswa + validasi dosen.
+app.use("/api/pengajuan-izin", pengajuanIzinRoutes);
 
 // ─── Health Check ─────────────────────────────────────────────────────────────
 app.get("/api/health", (_req, res) => {
