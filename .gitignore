@@ -50,6 +50,7 @@ build/
 .DS_Store
 Thumbs.db
 dummy_import_kelas.csv
+data_dummy_mahasiswa.csv
 
 # Agents
 

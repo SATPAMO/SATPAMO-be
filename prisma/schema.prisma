@@ -51,6 +51,7 @@ model Mahasiswa {
   kelasMahasiswas KelasMahasiswa[]
   notifications   Notification[]
   pengajuanIzin   PengajuanIzin[]
+  nilaiAkademik   NilaiAkademik[]
 
   @@map("mahasiswas")
 }
@@ -95,6 +96,7 @@ model Kelas {
   pengaturan    PengaturanKuota?
   sesi          SesiPresensi?
   pengajuanIzin PengajuanIzin[]
+  nilaiAkademik NilaiAkademik[]
 
   @@index([mataKuliahId])
   @@map("kelas")
@@ -142,6 +144,29 @@ model KelasMahasiswa {
 
   @@unique([kelasId, mahasiswaId])
   @@map("kelas_mahasiswa")
+}
+
+// ─────────────────────────────────────────────
+// NilaiAkademik — Nilai huruf per mahasiswa per kelas (diisi dosen)
+// Menjadi sumber IPK/IPS pada halaman Hasil Studi mahasiswa.
+// ─────────────────────────────────────────────
+model NilaiAkademik {
+  id          String   @id @default(cuid())
+  kelasId     String
+  mahasiswaId String
+  // Nilai huruf: A, A-, B+, B, B-, C+, C, D, E
+  nilai       String
+  catatan     String?
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  kelas     Kelas     @relation(fields: [kelasId], references: [id], onDelete: Cascade)
+  mahasiswa Mahasiswa @relation(fields: [mahasiswaId], references: [id], onDelete: Cascade)
+
+  @@unique([kelasId, mahasiswaId])
+  @@index([mahasiswaId])
+  @@map("nilai_akademik")
 }
 
 // ─────────────────────────────────────────────

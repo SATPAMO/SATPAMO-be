@@ -211,6 +211,27 @@ router.post("/", uploadSingle, async (req, res) => {
       return res.status(404).json({ success: false, message: "Kelas tidak ditemukan." });
     }
 
+    // Mahasiswa yang sudah tercatat hadir/terlambat pada rentang tanggal
+    // tersebut tidak boleh mengajukan izin untuk kelas yang sama.
+    const alreadyPresent = await prisma.attendance.findFirst({
+      where: {
+        mahasiswaId: req.user.id,
+        kelasId,
+        date: { gte: tanggalMulai, lte: tanggalSelesai },
+        status: { in: ["PRESENT", "LATE"] },
+      },
+      select: { date: true },
+      orderBy: { date: "asc" },
+    });
+    if (alreadyPresent) {
+      return res.status(409).json({
+        success: false,
+        message: `Anda sudah tercatat hadir pada tanggal ${formatDateOnly(
+          alreadyPresent.date
+        )} untuk mata kuliah ini, sehingga tidak dapat mengajukan izin.`,
+      });
+    }
+
     if (jenis === "SAKIT") {
       const pengaturan = await getPengaturanKuota(kelasId);
       const maxSurat = pengaturan.suratDokterMaxDays;

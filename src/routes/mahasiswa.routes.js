@@ -4,7 +4,9 @@ const { body, query, validationResult } = require("express-validator");
 const prisma = require("../lib/prisma");
 const { authenticate } = require("../middleware/auth");
 const { normalizeEmail } = require("../lib/activation");
+const { DEFAULT_PENGATURAN } = require("../lib/pengaturanKuota");
 const { parseCsvString, parseExcelBuffer } = require("../lib/scheduleValidator");
+const { resolveGrade, weightedAverage } = require("../lib/nilai");
 
 const router = express.Router();
 
@@ -205,6 +207,7 @@ async function fetchStudentEnrollments(mahasiswaId) {
           dosen: { select: { id: true, username: true, email: true } },
           mataKuliah: true,
           jadwals: { orderBy: { hari: "asc" } },
+          pengaturan: { select: { minAttendancePercent: true } },
           _count: { select: { mahasiswas: true } },
         },
       },
@@ -280,6 +283,9 @@ router.get("/me/kelas", async (req, res) => {
       sks: e.kelas.mataKuliah ? e.kelas.mataKuliah.sks : null,
       jadwals: e.kelas.jadwals,
       totalMahasiswa: e.kelas._count.mahasiswas,
+      minAttendancePercent:
+        e.kelas.pengaturan?.minAttendancePercent ??
+        DEFAULT_PENGATURAN.minAttendancePercent,
       enrolledAt: e.enrolledAt,
     }));
 
@@ -325,6 +331,105 @@ router.get("/me/krs", async (req, res) => {
   } catch (err) {
     console.error("[MAHASISWA] GET /me/krs error:", err);
     return res.status(500).json({ success: false, message: "Gagal memuat KRS: " + err.message });
+  }
+});
+
+// ─── GET /api/mahasiswa/me/hasil-studi ────────────────────────────────────────
+// Transkrip mahasiswa login: daftar mata kuliah + nilai huruf dari dosen,
+// dikelompokkan per semester, lengkap dengan IPS (per semester) dan IPK.
+router.get("/me/hasil-studi", async (req, res) => {
+  if (req.user.role !== "MAHASISWA") {
+    return res.status(403).json({
+      success: false,
+      message: "Endpoint ini khusus untuk akun mahasiswa yang login.",
+    });
+  }
+
+  try {
+    const [enrollments, mahasiswa] = await Promise.all([
+      fetchStudentEnrollments(req.user.id),
+      prisma.mahasiswa.findUnique({
+        where: { id: req.user.id },
+        select: { semester: true, jurusan: true, nim: true, name: true },
+      }),
+    ]);
+
+    const nilaiRows = await prisma.nilaiAkademik.findMany({
+      where: { mahasiswaId: req.user.id },
+      select: { kelasId: true, nilai: true, updatedAt: true },
+    });
+    const nilaiByKelas = new Map(nilaiRows.map((row) => [row.kelasId, row]));
+
+    const activeSemester = mahasiswa?.semester || 1;
+
+    const matkul = enrollments.map((e) => {
+      const nilai = nilaiByKelas.get(e.kelas.id);
+      const grade = nilai ? resolveGrade(nilai.nilai) : null;
+      return {
+        kelasId: e.kelas.id,
+        kodeKelas: e.kelas.kode,
+        namaKelas: e.kelas.nama,
+        mataKuliah: e.kelas.mataKuliah
+          ? { id: e.kelas.mataKuliah.id, kode: e.kelas.mataKuliah.kode, nama: e.kelas.mataKuliah.nama }
+          : null,
+        namaMatkul: e.kelas.mataKuliah?.nama || e.kelas.nama,
+        sks: e.kelas.mataKuliah?.sks ?? 3,
+        semester: e.kelas.mataKuliah?.semester ?? activeSemester,
+        dosen: e.kelas.dosen ? e.kelas.dosen.username : null,
+        nilai: grade && grade !== undefined ? grade.huruf : null,
+        bobot: grade && grade !== undefined ? grade.bobot : null,
+        dinilaiPada: nilai ? nilai.updatedAt : null,
+      };
+    });
+
+    // Kelompokkan per semester; semester tanpa mata kuliah tidak dibuatkan kartu.
+    const semesterMap = new Map();
+    for (const item of matkul) {
+      const key = item.semester || activeSemester;
+      if (!semesterMap.has(key)) semesterMap.set(key, []);
+      semesterMap.get(key).push(item);
+    }
+
+    const semesters = [...semesterMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([semester, items]) => {
+        const dinilai = items.filter((i) => i.bobot !== null);
+        return {
+          semester,
+          totalMatkul: items.length,
+          totalSks: items.reduce((sum, i) => sum + i.sks, 0),
+          sksDinilai: dinilai.reduce((sum, i) => sum + i.sks, 0),
+          ips: weightedAverage(dinilai),
+          matkul: items,
+        };
+      });
+
+    // IPK hanya menghitung mata kuliah yang sudah punya nilai.
+    const semuaDinilai = matkul
+      .filter((i) => i.bobot !== null)
+      .map((i) => ({ sks: i.sks, bobot: i.bobot }));
+
+    return res.json({
+      success: true,
+      data: {
+        mahasiswa: mahasiswa
+          ? { nim: mahasiswa.nim, name: mahasiswa.name, jurusan: mahasiswa.jurusan, semester: activeSemester }
+          : null,
+        ipk: weightedAverage(semuaDinilai),
+        totalSks: matkul.reduce((sum, i) => sum + i.sks, 0),
+        sksDinilai: semuaDinilai.reduce((sum, i) => sum + i.sks, 0),
+        totalMatkul: matkul.length,
+        // true bila dosen belum mengisi satu pun nilai; mobile memakai ini untuk
+        // membedakan "belum dinilai" dari IPK 0.00 yang sah.
+        belumDinilai: semuaDinilai.length === 0,
+        semesters,
+      },
+    });
+  } catch (err) {
+    console.error("[MAHASISWA] GET /me/hasil-studi error:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Gagal memuat hasil studi: " + err.message });
   }
 });
 

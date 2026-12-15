@@ -11,6 +11,7 @@ const {
 } = require("../lib/scheduleValidator");
 const { getPengaturanKuota } = require("../lib/pengaturanKuota");
 const { getActiveGeofence } = require("../lib/geofence");
+const { GRADES, resolveGrade } = require("../lib/nilai");
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -1224,8 +1225,127 @@ router.delete("/:id/mahasiswa/:mahasiswaId", async (req, res) => {
 });
 
 
+// ─── GET /api/kelas/:id/nilai ────────────────────────────────────────────────
+// Daftar nilai huruf seluruh mahasiswa terdaftar pada kelas ini.
+// Hanya dosen pengampu/admin yang boleh melihat (lewat checkKelasAccess).
+router.get("/:id/nilai", async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const { error } = await checkKelasAccess(id, req.user);
+    if (error) return res.status(error.status).json({ success: false, message: error.message });
+
+    const [members, nilaiRows] = await Promise.all([
+      prisma.kelasMahasiswa.findMany({
+        where: { kelasId: id },
+        include: { mahasiswa: { select: { id: true, nim: true, name: true } } },
+        orderBy: { mahasiswa: { name: "asc" } },
+      }),
+      prisma.nilaiAkademik.findMany({ where: { kelasId: id } }),
+    ]);
+
+    const nilaiByMahasiswa = new Map(nilaiRows.map((row) => [row.mahasiswaId, row]));
+
+    return res.json({
+      success: true,
+      data: members.map((m) => {
+        const row = nilaiByMahasiswa.get(m.mahasiswa.id);
+        return {
+          mahasiswaId: m.mahasiswa.id,
+          nim: m.mahasiswa.nim,
+          name: m.mahasiswa.name,
+          nilai: row ? row.nilai : null,
+          catatan: row ? row.catatan : null,
+          updatedAt: row ? row.updatedAt : null,
+        };
+      }),
+      skala: GRADES,
+    });
+  } catch (err) {
+    console.error("[KELAS] GET /:id/nilai error:", err);
+    return res.status(500).json({ success: false, message: "Gagal memuat nilai: " + err.message });
+  }
+});
+
+// ─── POST /api/kelas/:id/nilai ───────────────────────────────────────────────
+// Simpan/perbarui nilai huruf. Body: { records: [{ mahasiswaId|nim, nilai, catatan? }] }
+// `nilai: null` atau "" menghapus nilai yang sudah ada.
+router.post("/:id/nilai", async (req, res) => {
+  const { id } = req.params;
+  const records = Array.isArray(req.body?.records) ? req.body.records : [];
+
+  if (records.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Data nilai kosong. Kirim 'records' berisi minimal satu mahasiswa.",
+    });
+  }
+
+  try {
+    const { error, kelas } = await checkKelasAccess(id, req.user);
+    if (error) return res.status(error.status).json({ success: false, message: error.message });
+
+    const members = await prisma.kelasMahasiswa.findMany({
+      where: { kelasId: id },
+      include: { mahasiswa: { select: { id: true, nim: true } } },
+    });
+    const idByMahasiswa = new Set(members.map((m) => m.mahasiswa.id));
+    const idByNim = new Map(members.map((m) => [m.mahasiswa.nim, m.mahasiswa.id]));
+
+    const saved = [];
+    const skipped = [];
+
+    for (const record of records) {
+      const mahasiswaId =
+        (record?.mahasiswaId && String(record.mahasiswaId)) ||
+        idByNim.get(String(record?.nim || "").trim()) ||
+        "";
+
+      if (!mahasiswaId || !idByMahasiswa.has(mahasiswaId)) {
+        skipped.push({ nim: record?.nim ?? null, reason: "Mahasiswa tidak terdaftar di kelas ini." });
+        continue;
+      }
+
+      const grade = resolveGrade(record?.nilai);
+      if (grade === undefined) {
+        skipped.push({ nim: record?.nim ?? null, reason: "Nilai huruf tidak dikenal." });
+        continue;
+      }
+
+      if (grade === null) {
+        await prisma.nilaiAkademik.deleteMany({ where: { kelasId: id, mahasiswaId } });
+        saved.push({ mahasiswaId, nilai: null });
+        continue;
+      }
+
+      const catatan = record?.catatan ? String(record.catatan).trim().slice(0, 255) : null;
+
+      await prisma.nilaiAkademik.upsert({
+        where: { kelasId_mahasiswaId: { kelasId: id, mahasiswaId } },
+        update: { nilai: grade.huruf, catatan, updatedBy: req.user.id },
+        create: {
+          kelasId: id,
+          mahasiswaId,
+          nilai: grade.huruf,
+          catatan,
+          updatedBy: req.user.id,
+        },
+      });
+      saved.push({ mahasiswaId, nilai: grade.huruf });
+    }
+
+    return res.json({
+      success: true,
+      message: `Nilai ${kelas.nama} tersimpan untuk ${saved.length} mahasiswa.`,
+      data: { saved, skipped },
+    });
+  } catch (err) {
+    console.error("[KELAS] POST /:id/nilai error:", err);
+    return res.status(500).json({ success: false, message: "Gagal menyimpan nilai: " + err.message });
+  }
+});
+
 // ─── GET /api/kelas/:id/statistik ───────────────────────────────────────────
-// Payload statistik kehadiran satu kelas: sesi, tren, distribusi, per mahasiswa.
 router.get("/:id/statistik", async (req, res) => {
   const { id } = req.params;
 
